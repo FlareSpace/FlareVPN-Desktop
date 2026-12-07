@@ -13,12 +13,7 @@ done
 if [ -d "/etc/polkit-1/rules.d" ]; then
     cat << 'EOF' > /etc/polkit-1/rules.d/10-flarevpn-resolved.rules
 polkit.addRule(function(action, subject) {
-    if ((action.id == "org.freedesktop.resolve1.set-link-dns" ||
-         action.id == "org.freedesktop.resolve1.set-link-domains" ||
-         action.id == "org.freedesktop.resolve1.set-link-default-route" ||
-         action.id == "org.freedesktop.resolve1.set-link-llmnr" ||
-         action.id == "org.freedesktop.resolve1.set-link-mdns" ||
-         action.id == "org.freedesktop.resolve1.set-link-dnsovertls") &&
+    if (action.id.indexOf("org.freedesktop.resolve1.") === 0 &&
         subject.local && subject.active) {
         return polkit.Result.YES;
     }

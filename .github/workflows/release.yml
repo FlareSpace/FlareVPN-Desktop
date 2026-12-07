@@ -107,7 +107,7 @@ jobs:
 
           cat << 'EOF' | sed 's/^[ \t]*//' > "$BUILD_DIR/.INSTALL"
           post_install() {
-              for file in /usr/lib/flarevpn/sing-box*; do
+              for file in /usr/lib/flarevpn/sing-box* /usr/bin/sing-box*; do
                   if [ -f "$file" ]; then
                       setcap 'cap_net_admin,cap_net_raw+ep' "$file" || true
                   fi
@@ -115,6 +115,27 @@ jobs:
 
               if [ -f "/usr/bin/flarevpn" ]; then
                   setcap 'cap_net_admin,cap_net_raw+ep' "/usr/bin/flarevpn" || true
+              fi
+
+              if [ -d "/etc/polkit-1/rules.d" ]; then
+                  cat > /etc/polkit-1/rules.d/10-flarevpn-resolved.rules << 'POLKIT'
+          polkit.addRule(function(action, subject) {
+              if (action.id.indexOf("org.freedesktop.resolve1.") === 0 &&
+                  subject.local && subject.active) {
+                  return polkit.Result.YES;
+              }
+          });
+          POLKIT
+                  chmod 644 /etc/polkit-1/rules.d/10-flarevpn-resolved.rules || true
+              elif [ -d "/etc/polkit-1/localauthority/50-local.d" ]; then
+                  cat > /etc/polkit-1/localauthority/50-local.d/10-flarevpn-resolved.pkla << 'POLKIT'
+          [FlareVPN resolved permissions]
+          Identity=unix-user:*
+          Action=org.freedesktop.resolve1.*
+          ResultAny=yes
+          ResultInactive=yes
+          ResultActive=yes
+          POLKIT
               fi
           }
 
