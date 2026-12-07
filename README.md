@@ -1,105 +1,88 @@
-# Flare VPN for Desktop
+# Flare VPN 2.0 Obsidian
 
 [![Telegram Channel](https://img.shields.io/badge/Telegram-Channel-blue?style=for-the-badge&logo=telegram)](https://t.me/FlareApp)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg?style=for-the-badge)](https://www.gnu.org/licenses/gpl-3.0)
 
-Next-level security and privacy for Desktop platforms (Windows & Linux).
-Flare is a powerful open-source VPN client designed for flexibility, security, and high performance. Powered by a custom sing-box core, Flare Desktop provides a modern, fast, and intuitive interface for managing your secure tunnels.
+Flare VPN is a fast and secure desktop VPN client built natively with GPUI and powered by a custom sing-box core. Obsidian is the 2.0 generation of the desktop app: no webview, no web runtime, a native window and a native tray.
 
----
+## Features
 
-## Languages / Языки
-- [English](#english-version)
-- [Русский](#русская-версия)
+- Native GPUI interface for Windows and Linux
+- VLESS with REALITY and XHTTP, VMess, Trojan, Shadowsocks, Hysteria 2, WireGuard
+- Mixed, proxy and TUN modes with system-wide routing
+- Subscriptions, profile management, latency checks and split tunneling
+- Proxy chains, fragmentation, multiplexing and FakeIP
+- Native tray integration and close-to-tray behavior
+- Portable AppImage that starts without extra desktop dependencies
 
----
+## Install
 
-## English Version
+### Linux in one command
 
-### Supported Protocols
-Flare Desktop supports a wide range of modern protocols, including:
-- **VLESS** (with REALITY & XHTTP support)
-- **Shadowsocks**
-- **Hysteria 2**
-- **VMess / Trojan**
-- And many others!
+```bash
+curl -fsSL https://github.com/FlareSpace/FlareVPN-Desktop/releases/latest/download/install.sh | sh
+```
 
-### Advanced Features
-Flare offers professional-grade tunnel settings to bypass censorship and optimize your connection:
-- **Fragmentation:** Split packets to evade detection.
-- **Mux:** Multiple streams over a single connection for better efficiency.
-- **Fake IP:** Enhance DNS performance and privacy.
-- **Proxy Chaining:** Route your traffic through multi-hop proxy chains.
-- **Cross-Platform:** Native builds available for Windows and Linux.
+The installer detects the distribution, downloads the matching release and installs Flare VPN. It configures the network privileges required by TUN mode and adds the application menu entry. Debian, Ubuntu, Fedora, RHEL, openSUSE and Arch Linux are supported. Other distributions receive the portable build.
 
-### Creating your own servers
-FlareVPN supports the deployment and management of your own VPN servers based on the most modern and block-resistant protocols:
-- **VLESS (with REALITY support)**
-- **Hysteria 2**
-- **Shadowsocks**
-- **WireGuard**
+### Packages
 
-### Installation
+| Platform | Package |
+| --- | --- |
+| Debian / Ubuntu | `flarevpn_2.0.0_amd64.deb` |
+| Fedora / RHEL / openSUSE | `flarevpn-2.0.0-1.x86_64.rpm` |
+| Arch Linux | `flarevpn-2.0.0-1-x86_64.pkg.tar.zst` |
+| Any Linux | `FlareVPN-2.0.0-x86_64.AppImage` |
+| Windows | `FlareVPN-2.0.0-windows-x64.zip` |
 
-#### Windows
-1. Download `Flare.VPN_x.x.x_x64-setup.exe` or `.msi` from the [Releases](https://github.com/FlareSpace/FlareVPN-Desktop/releases) page.
-2. Run the installer and follow the setup instructions.
-3. Launch Flare VPN and get started!
+Download them from the [Releases](https://github.com/FlareSpace/FlareVPN-Desktop/releases) page. For the AppImage run `chmod +x FlareVPN-2.0.0-x86_64.AppImage` once after downloading.
 
-#### Linux
-- **Debian / Ubuntu**: Download the `.deb` package and install via `sudo apt install ./Flare.VPN_amd64.deb`
-- **Universal AppImage**: Download `.AppImage`, make it executable (`chmod +x Flare.VPN_amd64.AppImage`), and run directly.
-- **Fedora / RHEL**: Download the `.rpm` package and install via `sudo dnf install ./Flare.VPN_x86_64.rpm`
+### Windows
 
-### Telegram Channel
-**[@FlareApp](https://t.me/FlareApp)** - Official Flare VPN news and updates.
+Extract `FlareVPN-2.0.0-windows-x64.zip` and run `flarevpn-obsidian.exe`. The archive already contains the matching sing-box core. TUN mode requires running the app as administrator.
 
----
+## Build
 
-## Русская Версия
+Requirements: Rust stable and the Linux development libraries listed in `.github/workflows/release.yml`.
 
-Новый уровень защиты и конфиденциальности для десктопных платформ (Windows и Linux).
-Flare — это мощный VPN-клиент с открытым исходным кодом, созданный для обеспечения гибкости, безопасности и высокой производительности. Flare Desktop предоставляет современный, быстрый и удобный интерфейс для управления вашими защищенными туннелями на базе кастомного ядра `sing-box`.
+```bash
+cargo build --release --locked
+```
 
-### Поддерживаемые протоколы
-Flare Desktop поддерживает широкий спектр современных протоколов:
-- **VLESS** (с поддержкой REALITY и XHTTP)
-- **Shadowsocks**
-- **Hysteria 2**
-- **VMess / Trojan**
-- И многие другие!
+The executable is `target/release/flarevpn-obsidian` (`flarevpn-obsidian.exe` on Windows). The sing-box core must sit next to the executable. Prebuilt cores for Linux and Windows x86-64 are stored in `backend/bin/`.
 
-### Продвинутые функции
-В Flare доступны профессиональные настройки туннелей для обхода цензуры и оптимизации соединения:
-- **Фрагментация:** Разделение пакетов для обхода средств обнаружения.
-- **Mux:** Мультиплексирование потоков для повышения эффективности.
-- **Fake IP:** Улучшение производительности DNS и конфиденциальности.
-- **Proxy Chaining:** Маршрутизация трафика через цепочки прокси (multi-hop).
-- **Кроссплатформенность:** Нативные сборки для Windows и Linux.
+To rebuild both cores from a neighboring `sing-box-flare` checkout, use Node.js and Go 1.26 or newer:
 
-### Создание своих серверов
-FlareVPN поддерживает развертывание и управление собственными VPN-серверами на базе самых современных и устойчивых к блокировкам протоколов:
-- **VLESS (с поддержкой REALITY)**
-- **Hysteria 2**
-- **Shadowsocks**
-- **WireGuard**
+```bash
+node download-sb.mjs
+```
 
-### Установка
+### Linux packages
 
-#### Windows
-1. Скачайте `Flare.VPN_x.x.x_x64-setup.exe` или `.msi` со страницы [Релизов](https://github.com/FlareSpace/FlareVPN-Desktop/releases).
-2. Запустите инсталлятор и следуйте инструкциям.
-3. Запустите Flare VPN и пользуйтесь!
+```bash
+cargo build --release --locked
+bash packaging/linux.sh
+```
 
-#### Linux
-- **Debian / Ubuntu**: Скачайте `.deb` пакет и установите через `sudo apt install ./Flare.VPN_amd64.deb`
-- **Универсальный AppImage**: Скачайте `.AppImage`, сделайте исполняемым (`chmod +x Flare.VPN_amd64.AppImage`) и запустите.
-- **Fedora / RHEL**: Скачайте `.rpm` пакет и установите через `sudo dnf install ./Flare.VPN_x86_64.rpm`
+The script writes the `.deb`, `.rpm`, Arch package and AppImage to `dist/`.
 
-### Telegram-канал
-**[@FlareApp](https://t.me/FlareApp)** — официальный Telegram-канал проекта Flare VPN.
+## Repository layout
 
----
+- `src/` and `assets/` - Obsidian application and its embedded resources
+- `backend/src/parser/` - sing-box profile converters reused by Obsidian
+- `backend/bin/` - prebuilt sing-box cores for Linux and Windows x86-64
+- `packaging/` - Linux packaging script and desktop entry
+- `install.sh` - one-command Linux installer
+- `.github/workflows/release.yml` - release pipeline
 
-## 📄 License
-This project is licensed under the [GPLv3 License](LICENSE).
+## Data
+
+Obsidian keeps settings and subscriptions in the `flarevpn-gpui` data directory, so existing installations retain their profiles.
+
+## Telegram
+
+**[@FlareApp](https://t.me/FlareApp)** - official Flare VPN news and updates.
+
+## License
+
+GPLv3. See the [GNU GPL v3](https://www.gnu.org/licenses/gpl-3.0) text.

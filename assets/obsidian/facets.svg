@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 550 443" >
+<defs>
+<linearGradient id="ground" x1="0" x2="1" y1="0" y2="1"><stop stop-color="#1b1b20"></stop><stop offset=".65" stop-color="#121216"></stop><stop offset="1" stop-color="#111115"></stop></linearGradient>
+<linearGradient id="upper" x1="0" x2=".8" y1="0" y2="1"><stop stop-color="#2b2a31"></stop><stop offset=".48" stop-color="#1c1b21"></stop><stop offset="1" stop-color="#141418"></stop></linearGradient>
+<linearGradient id="lower" x1="0" x2="1" y1="0" y2="1"><stop stop-color="#1b1a20"></stop><stop offset=".5" stop-color="#141418"></stop><stop offset="1" stop-color="#211f25"></stop></linearGradient>
+<linearGradient id="edge" x1="0" x2="1" y1="0" y2="1"><stop stop-color="#a19ba8" stop-opacity=".15"></stop><stop offset=".6" stop-color="#a19ba8" stop-opacity=".04"></stop><stop offset="1" stop-color="#a19ba8" stop-opacity=".09"></stop></linearGradient>
+<radialGradient cx="50%" cy="47%" id="vignette" r="72%"><stop stop-color="#0a0a0d" stop-opacity="0"></stop><stop offset="1" stop-color="#0a0a0d" stop-opacity=".42"></stop></radialGradient>
+</defs><rect fill="url(#ground)" height="443" width="550"></rect><path d="M0 0H401L96 257 0 288Z" fill="url(#upper)"></path><path d="M550 136V443H162L96 257Z" fill="url(#lower)"></path><path d="M401 0 96 257 0 288M96 257 550 136M96 257 162 443" fill="none" stroke="url(#edge)" stroke-width=".8"></path><rect fill="url(#vignette)" height="443" width="550"></rect><defs>
+<radialGradient id="haze"><stop stop-color="#353037" stop-opacity=".063"/><stop offset="1" stop-color="#353037" stop-opacity="0"/></radialGradient>
+<linearGradient id="floor" x2="0" y2="1"><stop offset=".6" stop-color="#0b0b0e" stop-opacity="0"/><stop offset="1" stop-color="#0b0b0e" stop-opacity=".463"/></linearGradient>
+</defs>
+<ellipse cx="258.5" cy="208.2" rx="319" ry="257" fill="url(#haze)"/>
+<rect width="550" height="443" fill="url(#floor)"/>
+</svg>

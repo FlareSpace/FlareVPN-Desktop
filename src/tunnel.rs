@@ -1,0 +1,1357 @@
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Write};
+use std::net::{IpAddr, TcpListener};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, TryRecvError};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use anyhow::{bail, Context, Result};
+use futures::channel::mpsc::{unbounded, UnboundedReceiver, UnboundedSender};
+use serde_json::{json, Value};
+
+use crate::app::TunnelMode;
+use crate::model::Profile;
+use crate::parser::{converter, dns, inbound, outbound, uri};
+use crate::settings::AppSettings;
+
+const VERSION: &str = "1.14.8";
+const PROXY_PORT: u16 = 2080;
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
+
+pub enum Event {
+    Started,
+    Exited(Option<String>),
+}
+
+pub struct Tunnel {
+    stop: mpsc::Sender<()>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl Tunnel {
+    pub fn start(
+        profile: Profile,
+        chain: Vec<Profile>,
+        mode: TunnelMode,
+        settings: AppSettings,
+    ) -> Result<(Self, UnboundedReceiver<Event>)> {
+        Self::start_process(profile, chain, mode, settings, None)
+    }
+
+    pub fn start_probe(
+        profile: Profile,
+        settings: AppSettings,
+    ) -> Result<(Self, UnboundedReceiver<Event>, u16)> {
+        let port = TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port();
+        let (tunnel, events) =
+            Self::start_process(profile, Vec::new(), TunnelMode::Proxy, settings, Some(port))?;
+        Ok((tunnel, events, port))
+    }
+
+    fn start_process(
+        profile: Profile,
+        chain: Vec<Profile>,
+        mode: TunnelMode,
+        settings: AppSettings,
+        probe_port: Option<u16>,
+    ) -> Result<(Self, UnboundedReceiver<Event>)> {
+        let (stop, cancelled) = mpsc::channel();
+        let (events, receiver) = unbounded();
+        let worker = thread::Builder::new()
+            .name("sing-box".into())
+            .spawn(move || {
+                let error = run(
+                    &profile, &chain, mode, &settings, probe_port, &cancelled, &events,
+                )
+                .err()
+                .map(|error| format!("{error:#}"));
+                let _ = events.unbounded_send(Event::Exited(error));
+            })?;
+        Ok((
+            Self {
+                stop,
+                worker: Some(worker),
+            },
+            receiver,
+        ))
+    }
+
+    pub fn stop(&self) {
+        let _ = self.stop.send(());
+    }
+}
+
+impl Drop for Tunnel {
+    fn drop(&mut self) {
+        self.stop();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn binary() -> Result<PathBuf> {
+    let name = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("linux", "x86_64") => "sing-box-x86_64-unknown-linux-gnu",
+        ("windows", "x86_64") => "sing-box-x86_64-pc-windows-msvc.exe",
+        _ => bail!("sing-box {VERSION} is unavailable on this platform"),
+    };
+    let executable = std::env::current_exe()?;
+    let adjacent = executable.with_file_name(name);
+    if adjacent.is_file() {
+        return Ok(adjacent);
+    }
+    let development = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("backend/bin")
+        .join(name);
+    if development.is_file() {
+        return Ok(development);
+    }
+    bail!("sing-box {VERSION} is missing: {}", adjacent.display());
+}
+
+fn configuration(
+    profile: &Profile,
+    chain: &[Profile],
+    mode: TunnelMode,
+    settings: &AppSettings,
+) -> Result<Value> {
+    let mut config = profile_config(profile, settings.remote_dns_doh)?;
+    dns::fix_dns_remote_detour(config.as_object_mut().context("Invalid sing-box profile")?);
+    let mut listeners = Vec::new();
+    if mode != TunnelMode::Proxy {
+        let mut tun = inbound::create_tun_inbound(&config);
+        if !settings.mtu_auto {
+            tun["mtu"] = json!(settings.mtu_value);
+        }
+        tun["stack"] = json!(settings.network_stack);
+        tun["dns_mode"] = json!("hijack");
+        listeners.push(tun);
+    }
+    if mode != TunnelMode::Tun {
+        listeners.push(json!({
+            "type": "mixed", "tag": "mixed-in", "listen": "127.0.0.1",
+            "listen_port": PROXY_PORT, "set_system_proxy": mode == TunnelMode::Proxy
+        }));
+    }
+    config["inbounds"] = json!(listeners);
+    config["log"] = json!({"level": "info"});
+
+    let local_resolver = "flare-local";
+    if config["dns"].is_null() {
+        config["dns"] = json!({});
+    }
+    let dns_config = config["dns"]
+        .as_object_mut()
+        .context("Invalid DNS configuration")?;
+    dns_config.remove("independent_cache");
+    let servers = dns_config
+        .entry("servers")
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+        .context("Invalid DNS servers")?;
+    for server in servers.iter_mut() {
+        if server.is_string() || server.get("address").is_some() {
+            *server = dns::migrate_dns_server(server).context("Invalid DNS server")?;
+        }
+    }
+    if !servers.iter().any(|server| server["tag"] == local_resolver) {
+        servers.push(json!({"type": "local", "tag": local_resolver}));
+    }
+
+    let (primary, removed) = migrate_outbounds(&mut config)?;
+    let chain_entry = chain_entry_tag(&config).unwrap_or_else(|| primary.clone());
+    let base_outbounds = config["outbounds"].as_array().map_or(0, Vec::len);
+    let chain_exit =
+        append_proxy_chain(&mut config, chain, settings, &chain_entry, local_resolver)?;
+    if let Some(exit) = chain_exit.as_deref() {
+        redirect_chain_references(&mut config, base_outbounds, &chain_entry, exit);
+    }
+    let primary = chain_exit.as_deref().unwrap_or(&primary);
+    apply_advanced_outbound_settings(&mut config, settings);
+    apply_advanced_dns_settings(&mut config["dns"], settings, primary, local_resolver)?;
+    if config["route"].is_null() {
+        config["route"] = json!({});
+    }
+    let route = config["route"]
+        .as_object_mut()
+        .context("Invalid route configuration")?;
+    if mode != TunnelMode::Proxy {
+        route.insert("auto_detect_interface".into(), json!(true));
+    }
+    route
+        .entry("default_domain_resolver")
+        .or_insert(json!(local_resolver));
+    let final_tag = route.entry("final").or_insert_with(|| json!(primary));
+    let final_action = final_tag.as_str().and_then(|tag| removed.get(tag)).copied();
+    if final_action.is_some() {
+        *final_tag = json!(primary);
+    }
+    let rules = route
+        .entry("rules")
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+        .context("Invalid routing rules")?;
+    for rule in rules.iter_mut() {
+        if let Some(action) = rule["outbound"].as_str().and_then(|tag| removed.get(tag)) {
+            let object = rule.as_object_mut().context("Invalid routing rule")?;
+            object.remove("outbound");
+            object.insert("action".into(), json!(action));
+        }
+    }
+    if mode != TunnelMode::Proxy {
+        rules.splice(
+            0..0,
+            [
+                json!({"action": "sniff"}),
+                json!({"protocol": "dns", "action": "hijack-dns"}),
+            ],
+        );
+    }
+    if let Some(action) = final_action {
+        if !split_tunneling_whitelist(mode, settings) {
+            rules.push(json!({"action": action}));
+        }
+    }
+    apply_split_tunneling(&mut config, mode, settings, primary)?;
+    Ok(config)
+}
+
+fn split_tunneling_whitelist(mode: TunnelMode, settings: &AppSettings) -> bool {
+    mode != TunnelMode::Proxy
+        && settings.split_tunneling_enabled
+        && ((settings.split_tunneling_apps_mode == "whitelist"
+            && !settings.split_tunneling_apps.is_empty())
+            || (settings.split_tunneling_domains_mode == "whitelist"
+                && !settings.split_tunneling_domains.is_empty()))
+}
+
+fn apply_split_tunneling(
+    config: &mut Value,
+    mode: TunnelMode,
+    settings: &AppSettings,
+    proxy: &str,
+) -> Result<()> {
+    if !settings.split_tunneling_enabled || mode == TunnelMode::Proxy {
+        return Ok(());
+    }
+
+    let apps = crate::settings::normalize_split_apps(&settings.split_tunneling_apps);
+    let domains = crate::settings::normalize_split_domains(&settings.split_tunneling_domains);
+    if apps.is_empty() && domains.is_empty() {
+        return Ok(());
+    }
+
+    let direct = ensure_direct_outbound(config)?;
+    let mut direct_matchers = Vec::new();
+    let mut proxy_matchers = Vec::new();
+
+    if !apps.is_empty() {
+        let matcher = json!({
+            "process_path_regex": apps.iter().map(|app| split_app_pattern(app)).collect::<Vec<_>>()
+        });
+        if settings.split_tunneling_apps_mode == "whitelist" {
+            proxy_matchers.push(matcher);
+        } else {
+            direct_matchers.push(matcher);
+        }
+    }
+
+    let mut names = Vec::new();
+    let mut cidrs = Vec::new();
+    for domain in domains {
+        match domain.parse::<IpAddr>() {
+            Ok(IpAddr::V4(_)) => cidrs.push(format!("{domain}/32")),
+            Ok(IpAddr::V6(_)) => cidrs.push(format!("{domain}/128")),
+            Err(_) => names.push(domain),
+        }
+    }
+    let domain_target = if settings.split_tunneling_domains_mode == "whitelist" {
+        &mut proxy_matchers
+    } else {
+        &mut direct_matchers
+    };
+    if !names.is_empty() {
+        domain_target.push(json!({"domain_suffix": names}));
+    }
+    if !cidrs.is_empty() {
+        domain_target.push(json!({"ip_cidr": cidrs}));
+    }
+
+    let whitelist = !proxy_matchers.is_empty();
+    let route = config["route"]
+        .as_object_mut()
+        .context("Invalid route configuration")?;
+    if whitelist {
+        route.insert("final".into(), json!(direct));
+    }
+    let rules = route["rules"]
+        .as_array_mut()
+        .context("Invalid routing rules")?;
+    let mut index = rules
+        .iter()
+        .position(|rule| rule["action"] == "hijack-dns")
+        .map(|index| index + 1)
+        .unwrap_or(0);
+
+    for (matchers, outbound) in [(direct_matchers, direct.as_str()), (proxy_matchers, proxy)] {
+        if matchers.is_empty() {
+            continue;
+        }
+        let rule = split_rule(matchers, outbound)?;
+        rules.insert(index, rule);
+        index += 1;
+    }
+    if whitelist {
+        rules.insert(index, json!({"action": "route", "outbound": direct}));
+    }
+    Ok(())
+}
+
+fn split_rule(mut matchers: Vec<Value>, outbound: &str) -> Result<Value> {
+    let mut rule = if matchers.len() == 1 {
+        matchers.remove(0)
+    } else {
+        json!({"type": "logical", "mode": "or", "rules": matchers})
+    };
+    let object = rule.as_object_mut().context("Invalid split rule")?;
+    object.insert("action".into(), json!("route"));
+    object.insert("outbound".into(), json!(outbound));
+    Ok(rule)
+}
+
+fn split_app_pattern(app: &str) -> String {
+    let base = app
+        .strip_suffix(".exe")
+        .or_else(|| app.strip_suffix(".EXE"))
+        .unwrap_or(app);
+    let escaped = regex::escape(base);
+    format!(r"(?i)(^|[/\\]){escaped}(\.exe)?$")
+}
+
+fn ensure_direct_outbound(config: &mut Value) -> Result<String> {
+    let outbounds = config["outbounds"]
+        .as_array_mut()
+        .context("Invalid outbounds")?;
+    if let Some(tag) = outbounds
+        .iter()
+        .find(|outbound| outbound["type"] == "direct")
+        .and_then(|outbound| outbound["tag"].as_str())
+    {
+        return Ok(tag.to_string());
+    }
+    let mut tag = "flare-direct".to_string();
+    while outbounds
+        .iter()
+        .any(|outbound| outbound["tag"].as_str() == Some(tag.as_str()))
+    {
+        tag.push('_');
+    }
+    outbounds.push(json!({"type": "direct", "tag": tag}));
+    Ok(tag)
+}
+
+fn chain_entry_tag(config: &Value) -> Option<String> {
+    let outbounds = config["outbounds"].as_array()?;
+    let tag = outbound::find_primary_proxy_tag(outbounds);
+    outbounds
+        .iter()
+        .any(|outbound| outbound["tag"].as_str() == Some(tag.as_str()))
+        .then_some(tag)
+}
+
+/// Points every reference to the entry proxy outbound at the chain exit, so
+/// routing rules and DNS detours reach the destination hop instead of
+/// bypassing the chain. Chain hops themselves are appended after the base
+/// outbounds and stay untouched.
+fn redirect_chain_references(config: &mut Value, base_outbounds: usize, entry: &str, exit: &str) {
+    if let Some(outbounds) = config["outbounds"].as_array_mut() {
+        for outbound in outbounds.iter_mut().take(base_outbounds) {
+            redirect_outbound_references(outbound, entry, exit);
+        }
+    }
+    if config["route"]["final"].as_str() == Some(entry) {
+        config["route"]["final"] = json!(exit);
+    }
+    redirect_outbound_references(&mut config["route"], entry, exit);
+    redirect_outbound_references(&mut config["dns"], entry, exit);
+}
+
+fn redirect_outbound_references(value: &mut Value, entry: &str, exit: &str) {
+    match value {
+        Value::Object(object) => {
+            for key in ["outbound", "detour"] {
+                if object.get(key).and_then(Value::as_str) == Some(entry) {
+                    object.insert(key.to_owned(), json!(exit));
+                }
+            }
+            if let Some(tags) = object.get_mut("outbounds").and_then(Value::as_array_mut) {
+                for tag in tags {
+                    if tag.as_str() == Some(entry) {
+                        *tag = json!(exit);
+                    }
+                }
+            }
+            for child in object.values_mut() {
+                redirect_outbound_references(child, entry, exit);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                redirect_outbound_references(item, entry, exit);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn unique_chain_tag(outbounds: &[Value], base: &str) -> String {
+    let mut tag = base.to_string();
+    while outbounds
+        .iter()
+        .any(|outbound| outbound["tag"].as_str() == Some(tag.as_str()))
+    {
+        tag.push('_');
+    }
+    tag
+}
+
+fn is_chain_group(kind: &str) -> bool {
+    matches!(kind, "selector" | "urltest")
+}
+
+fn is_legacy_special(kind: &str) -> bool {
+    matches!(kind, "direct" | "block" | "dns" | "dns-out")
+}
+
+fn chain_hop_primary(profile: &Profile, outbounds: &[Value]) -> Result<String> {
+    let primary = outbound::find_primary_proxy_tag(outbounds);
+    outbounds
+        .iter()
+        .find(|outbound| outbound["tag"].as_str() == Some(primary.as_str()))
+        .or_else(|| {
+            outbounds
+                .iter()
+                .find(|outbound| !is_legacy_special(outbound["type"].as_str().unwrap_or_default()))
+        })
+        .and_then(|outbound| outbound["tag"].as_str())
+        .map(str::to_owned)
+        .with_context(|| {
+            format!(
+                "Missing primary outbound for the chain hop: {}",
+                profile.name
+            )
+        })
+}
+
+/// Merges every hop profile into the base config, mirroring the Android
+/// client: hop tags are renamed to avoid collisions, internal references are
+/// remapped, and each hop dials through the previous one so the last hop
+/// becomes the exit.
+fn append_proxy_chain(
+    config: &mut Value,
+    chain: &[Profile],
+    settings: &AppSettings,
+    entry: &str,
+    resolver: &str,
+) -> Result<Option<String>> {
+    if chain.is_empty() {
+        return Ok(None);
+    }
+    let outbounds = config["outbounds"]
+        .as_array_mut()
+        .context("Invalid outbounds")?;
+    let mut previous = entry.to_owned();
+    for (index, profile) in chain.iter().enumerate() {
+        let hop_config = profile_config(profile, settings.remote_dns_doh)
+            .with_context(|| format!("Invalid chain profile: {}", profile.name))?;
+        let hop_outbounds = hop_config["outbounds"]
+            .as_array()
+            .context("Missing chain outbounds")?;
+        let hop_primary = chain_hop_primary(profile, hop_outbounds)?;
+        let exit_tag = unique_chain_tag(outbounds, &format!("flare-chain-{}", index + 1));
+        let mut renamed = HashMap::new();
+        for (position, outbound) in hop_outbounds.iter().enumerate() {
+            let Some(tag) = outbound["tag"].as_str() else {
+                continue;
+            };
+            let target = if tag == hop_primary {
+                exit_tag.clone()
+            } else {
+                unique_chain_tag(outbounds, &format!("{exit_tag}-{position}"))
+            };
+            renamed.insert(tag.to_owned(), target);
+        }
+
+        for outbound in hop_outbounds {
+            let kind = outbound["type"].as_str().unwrap_or_default();
+            if is_legacy_special(kind) {
+                continue;
+            }
+            let Some(target) = outbound["tag"]
+                .as_str()
+                .and_then(|tag| renamed.get(tag))
+                .cloned()
+            else {
+                continue;
+            };
+            let mut hop = outbound.clone();
+            hop["tag"] = json!(target);
+            let internal_detour = hop["detour"]
+                .as_str()
+                .and_then(|tag| renamed.get(tag))
+                .cloned();
+            match internal_detour {
+                Some(detour) => hop["detour"] = json!(detour),
+                None if is_chain_group(kind) => {
+                    hop.as_object_mut()
+                        .context("Invalid chain outbound")?
+                        .remove("detour");
+                }
+                None => hop["detour"] = json!(previous),
+            }
+            if let Some(tags) = hop.get_mut("outbounds").and_then(Value::as_array_mut) {
+                for tag in tags {
+                    if let Some(renamed) = tag.as_str().and_then(|tag| renamed.get(tag)) {
+                        *tag = json!(renamed);
+                    }
+                }
+            }
+            if let Some(default) = hop
+                .get("default")
+                .and_then(Value::as_str)
+                .and_then(|tag| renamed.get(tag))
+            {
+                hop["default"] = json!(default);
+            }
+            hop.as_object_mut()
+                .context("Invalid chain outbound")?
+                .remove("domain_resolver");
+            if hop["server"]
+                .as_str()
+                .is_some_and(|server| server.parse::<IpAddr>().is_err())
+            {
+                hop["domain_resolver"] = json!(resolver);
+            }
+            outbounds.push(hop);
+        }
+        previous = exit_tag;
+    }
+    Ok(Some(previous))
+}
+
+fn apply_advanced_outbound_settings(config: &mut Value, settings: &AppSettings) {
+    let Some(outbounds) = config["outbounds"].as_array_mut() else {
+        return;
+    };
+    for outbound in outbounds {
+        let protocol = outbound["type"].as_str().unwrap_or_default();
+        let supports_tls_options = !matches!(
+            protocol,
+            "hysteria" | "hysteria2" | "tuic" | "anytls" | "naive"
+        ) && outbound["transport"]["type"] != "quic";
+        let supports_mux = matches!(protocol, "shadowsocks" | "vmess" | "vless" | "trojan")
+            && outbound["flow"] != "xtls-rprx-vision"
+            && outbound["tls"]["reality"]["enabled"] != true
+            && outbound["udp_over_tcp"] != true
+            && outbound["udp_over_tcp"]["enabled"] != true;
+
+        if supports_tls_options && outbound["tls"]["enabled"] == true {
+            let tls = &mut outbound["tls"];
+            if settings.tls_fingerprint != "auto" {
+                tls["utls"] = json!({"enabled": true, "fingerprint": settings.tls_fingerprint});
+            }
+            if settings.tls_spoof_enabled {
+                let server_name = tls["server_name"].as_str().unwrap_or_default();
+                let spoof_domain = settings.tls_spoof_domain.trim();
+                if !spoof_domain.is_empty()
+                    && tls["disable_sni"] != true
+                    && !server_name.is_empty()
+                    && server_name.parse::<IpAddr>().is_err()
+                    && !server_name.eq_ignore_ascii_case(spoof_domain)
+                {
+                    tls["spoof"] = json!(spoof_domain);
+                    tls["spoof_method"] = json!(settings.tls_spoof_method);
+                }
+            }
+            if settings.fragmentation_enabled {
+                tls["record_fragment"] = json!(true);
+                tls["fragment"] = json!(settings.fragmentation_fallback == "enabled");
+                if settings.fragmentation_fallback == "enabled" {
+                    tls["fragment_fallback_delay"] =
+                        json!(format!("{}ms", settings.fragmentation_timeout));
+                }
+            }
+        }
+
+        if settings.mux_enabled && supports_mux {
+            outbound["multiplex"] = json!({
+                "enabled": true,
+                "protocol": settings.mux_protocol,
+                "max_streams": settings.mux_concurrency,
+                "padding": settings.mux_padding
+            });
+        }
+    }
+}
+
+fn apply_advanced_dns_settings(
+    dns: &mut Value,
+    settings: &AppSettings,
+    primary: &str,
+    local_resolver: &str,
+) -> Result<()> {
+    let remote_tag = "dns-remote";
+    let servers = dns["servers"]
+        .as_array_mut()
+        .context("Invalid DNS servers")?;
+    let remote = servers
+        .iter()
+        .position(|server| server["tag"] == remote_tag);
+    if remote.is_some()
+        || settings.remote_dns != "auto"
+        || !settings.remote_dns_doh
+        || settings.remote_dns_strictly_tun
+    {
+        let doh = settings.remote_dns_doh;
+        let address = match (settings.remote_dns.as_str(), doh) {
+            ("custom", _) => &settings.custom_remote_dns,
+            ("adguard", _) => "94.140.14.14",
+            ("google", true) => "https://dns.google/dns-query",
+            ("google", false) => "tls://dns.google",
+            ("quad9", true) => "https://dns.quad9.net/dns-query",
+            ("quad9", false) => "9.9.9.9",
+            _ => "1.1.1.1",
+        };
+        let parsed = crate::dns::parse_custom_dns_address(address, doh);
+        let mut server = json!({"type": parsed.kind, "tag": remote_tag, "server": parsed.server});
+        if parsed.server.parse::<IpAddr>().is_err() {
+            server["domain_resolver"] = json!(local_resolver);
+        }
+        if let Some(port) = parsed.server_port {
+            server["server_port"] = json!(port);
+        }
+        if let Some(path) = parsed.path {
+            server["path"] = json!(path);
+        }
+        if primary != "direct" {
+            server["detour"] = json!(primary);
+        }
+        if let Some(index) = remote {
+            servers[index] = server;
+        } else {
+            servers.push(server);
+            if dns["final"].is_null() {
+                dns["final"] = json!(remote_tag);
+            }
+        }
+        if settings.remote_dns_strictly_tun {
+            dns["final"] = json!(remote_tag);
+        }
+    }
+
+    if settings.fake_ip_enabled {
+        let tag = "dns-fakeip";
+        let servers = dns["servers"]
+            .as_array_mut()
+            .context("Invalid DNS servers")?;
+        if !servers.iter().any(|server| server["tag"] == tag) {
+            servers.push(json!({
+                "type": "fakeip", "tag": tag, "inet4_range": "198.18.0.0/15", "inet6_range": "fc00::/18"
+            }));
+        }
+        dns["reverse_mapping"] = json!(true);
+        if dns["rules"].is_null() {
+            dns["rules"] = json!([]);
+        }
+        let rules = dns["rules"].as_array_mut().context("Invalid DNS rules")?;
+        if !rules.iter().any(|rule| rule["server"] == tag) {
+            rules.push(json!({"query_type": ["A", "AAAA"], "action": "route", "server": tag}));
+        }
+    }
+    Ok(())
+}
+
+fn profile_config(profile: &Profile, doh: bool) -> Result<Value> {
+    let source = if !profile.config_json.trim().is_empty() {
+        let source: Value = serde_json::from_str(&profile.config_json)?;
+        if source.get("outbounds").is_none()
+            && source.get("endpoints").is_none()
+            && (source.get("type").is_some() || source.get("protocol").is_some())
+        {
+            json!({"outbounds": [source]}).to_string()
+        } else {
+            profile.config_json.clone()
+        }
+    } else if profile.uri.starts_with("socks://") {
+        let proxy = url::Url::parse(&profile.uri)?;
+        let host = proxy.host_str().context("SOCKS profile has no server")?;
+        return Ok(json!({"outbounds": [{
+            "type": "socks", "tag": "proxy", "server": host.trim_matches(['[', ']']),
+            "server_port": proxy.port().unwrap_or(1080),
+            "username": crate::model::percent_decode(proxy.username()),
+            "password": crate::model::percent_decode(proxy.password().unwrap_or_default())
+        }]}));
+    } else {
+        let outbound = uri::parse_single_uri_to_xray(&profile.uri).map_err(anyhow::Error::msg)?;
+        json!({"outbounds": [outbound]}).to_string()
+    };
+    let converted = converter::convert_if_needed(&source, doh).map_err(anyhow::Error::msg)?;
+    Ok(serde_json::from_str(&converted)?)
+}
+
+fn migrate_outbounds(config: &mut Value) -> Result<(String, HashMap<String, &'static str>)> {
+    let mut removed = HashMap::new();
+    let mut migrated = Vec::new();
+    if config["outbounds"].is_null() {
+        config["outbounds"] = json!([]);
+    }
+    let outbounds = config["outbounds"]
+        .as_array_mut()
+        .context("Invalid outbounds")?;
+    outbounds.retain_mut(|entry| {
+        let action = match entry["type"].as_str() {
+            Some("wireguard") => {
+                let mut endpoint = entry.take();
+                let mut peer = json!({"allowed_ips": ["0.0.0.0/0", "::/0"]});
+                for (old, new) in [
+                    ("server", "address"),
+                    ("server_port", "port"),
+                    ("peer_public_key", "public_key"),
+                    ("pre_shared_key", "pre_shared_key"),
+                    ("reserved", "reserved"),
+                ] {
+                    if let Some(value) = endpoint
+                        .as_object_mut()
+                        .and_then(|object| object.remove(old))
+                    {
+                        peer[new] = value;
+                    }
+                }
+                if let Some(address) = endpoint
+                    .as_object_mut()
+                    .and_then(|object| object.remove("local_address"))
+                {
+                    endpoint["address"] = address;
+                }
+                endpoint["peers"] = json!([peer]);
+                migrated.push(endpoint);
+                return false;
+            }
+            Some("block") => "reject",
+            Some("dns") => "hijack-dns",
+            _ => return true,
+        };
+        if let Some(tag) = entry["tag"].as_str() {
+            removed.insert(tag.to_owned(), action);
+        }
+        false
+    });
+    let primary = outbound::find_primary_proxy_tag(outbounds);
+    let primary = outbounds
+        .iter()
+        .any(|entry| entry["tag"] == primary)
+        .then_some(primary);
+    let has_outbounds = !outbounds.is_empty();
+
+    if config["endpoints"].is_null() {
+        config["endpoints"] = json!([]);
+    }
+    let endpoints = config["endpoints"]
+        .as_array_mut()
+        .context("Invalid endpoints")?;
+    endpoints.extend(migrated);
+    if !has_outbounds && endpoints.is_empty() {
+        bail!("Profile has no usable outbounds");
+    }
+    let primary = config["route"]["final"]
+        .as_str()
+        .filter(|tag| {
+            config["outbounds"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .chain(config["endpoints"].as_array().into_iter().flatten())
+                .any(|outbound| outbound["tag"] == *tag)
+        })
+        .map(str::to_owned)
+        .or(primary)
+        .or_else(|| {
+            config["endpoints"]
+                .as_array()
+                .unwrap()
+                .first()
+                .and_then(|entry| entry["tag"].as_str())
+                .map(str::to_owned)
+        })
+        .or_else(|| {
+            config["outbounds"].as_array()?.first()?["tag"]
+                .as_str()
+                .map(str::to_owned)
+        })
+        .unwrap_or_default();
+    Ok((primary, removed))
+}
+
+fn run(
+    profile: &Profile,
+    chain: &[Profile],
+    mode: TunnelMode,
+    settings: &AppSettings,
+    probe_port: Option<u16>,
+    cancelled: &mpsc::Receiver<()>,
+    events: &UnboundedSender<Event>,
+) -> Result<()> {
+    let binary = binary()?;
+    #[cfg(target_os = "linux")]
+    if mode != TunnelMode::Proxy && probe_port.is_none() {
+        crate::elevation::prepare_core(&binary)?;
+    }
+    let version = Command::new(&binary).arg("version").output()?;
+    let expected = format!("sing-box version {VERSION}");
+    if !version.status.success()
+        || String::from_utf8_lossy(&version.stdout).lines().next() != Some(expected.as_str())
+    {
+        bail!("Expected {expected} at {}", binary.display());
+    }
+    let mut config = configuration(profile, chain, mode, settings)?;
+    if let Some(port) = probe_port {
+        let config_object = config
+            .as_object_mut()
+            .context("Invalid probe configuration")?;
+        config_object.remove("services");
+        config_object.remove("experimental");
+        config["inbounds"][0]["listen_port"] = json!(port);
+        config["inbounds"][0]["set_system_proxy"] = json!(false);
+    }
+    let config = serde_json::to_vec(&config)?;
+    if !matches!(cancelled.try_recv(), Err(TryRecvError::Empty)) {
+        return Ok(());
+    }
+
+    run_core(binary, &config, cancelled, events)
+}
+
+fn run_core(
+    binary: PathBuf,
+    config: &[u8],
+    cancelled: &mpsc::Receiver<()>,
+    events: &UnboundedSender<Event>,
+) -> Result<()> {
+    let mut command = Command::new(binary);
+    command
+        .args(["run", "--disable-color", "-c", "stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0000_0200);
+    }
+    let mut child = command.spawn().context("Could not launch sing-box")?;
+    let result = monitor(&mut child, config, cancelled, events);
+    stop_child(&mut child);
+    result
+}
+
+fn monitor(
+    child: &mut Child,
+    config: &[u8],
+    cancelled: &mpsc::Receiver<()>,
+    events: &UnboundedSender<Event>,
+) -> Result<()> {
+    let stderr = child.stderr.take().context("Missing sing-box stderr")?;
+    let (logs, lines) = mpsc::channel();
+    thread::spawn(move || {
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            if logs.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    child
+        .stdin
+        .take()
+        .context("Missing sing-box stdin")?
+        .write_all(config)?;
+
+    let started_at = Instant::now();
+    let mut started = false;
+    let mut last_error = None;
+    loop {
+        if !matches!(cancelled.try_recv(), Err(TryRecvError::Empty)) {
+            return Ok(());
+        }
+        match lines.recv_timeout(Duration::from_millis(50)) {
+            Ok(line) => {
+                if !started && line.contains("sing-box started") {
+                    started = true;
+                    let _ = events.unbounded_send(Event::Started);
+                }
+                if line.contains("FATAL") || line.contains("ERROR") {
+                    last_error = Some(line);
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => thread::sleep(Duration::from_millis(50)),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        if let Some(status) = child.try_wait()? {
+            while let Ok(line) = lines.recv_timeout(Duration::from_millis(50)) {
+                if line.contains("FATAL") || line.contains("ERROR") {
+                    last_error = Some(line);
+                }
+            }
+            bail!(
+                "{}",
+                last_error.unwrap_or_else(|| format!("sing-box exited ({status})"))
+            );
+        }
+        if !started && started_at.elapsed() >= STARTUP_TIMEOUT {
+            bail!("sing-box startup timed out");
+        }
+    }
+}
+
+fn stop_child(child: &mut Child) {
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return;
+    }
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+    }
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GenerateConsoleCtrlEvent(event: u32, process_group: u32) -> i32;
+        }
+        unsafe {
+            GenerateConsoleCtrlEvent(1, child.id());
+        }
+    }
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < deadline {
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn converts_xray_profiles_for_the_bundled_core() {
+        const ID: &str = "11111111-1111-1111-1111-111111111111";
+        let fixtures = [
+            json!({"protocol": "vless", "settings": {"address": "example.org", "port": "443", "id": ID, "encryption": "none"},
+                   "streamSettings": {"method": "websocket", "security": "tls", "wsSettings": {"path": "/ws?ed=2048", "host": "example.org"}}}),
+            json!({"protocol": "vless", "settings": {"address": "127.0.0.1", "port": 443, "id": ID, "encryption": "none"},
+            "streamSettings": {"method": "xhttp", "security": "tls", "xhttpSettings": {
+              "mode": "stream-up", "extra": {"xPaddingBytes": "100-200", "xmux": {"maxConcurrency": "1-4"},
+              "downloadSettings": {"address": "example.org", "port": 8443, "security": "tls", "xhttpSettings": {"path": "/down"}}}
+            }}}),
+            json!({"protocol": "vless", "settings": {"address": "127.0.0.1", "port": 443, "id": ID, "flow": "xtls-rprx-vision"},
+            "streamSettings": {"method": "raw", "security": "reality", "realitySettings": {
+              "serverName": "example.org", "password": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE", "shortId": "0123456789abcdef"
+            }}}),
+            json!({"protocol": "hysteria", "settings": {"version": 2, "address": "127.0.0.1", "port": 443},
+                   "streamSettings": {"method": "hysteria", "security": "tls", "hysteriaSettings": {"auth": "test-auth"},
+                     "finalmask": {"udp": [{"type": "salamander", "settings": {"password": "test-obfs"}}],
+                     "quicParams": {"brutalUp": "25 mbps", "udpHop": {"ports": "443,5000-5010", "interval": "5-10"}}}}}),
+            json!({"protocol": "vmess", "settings": {"vnext": [{"address": "127.0.0.1", "port": 443, "users": [{"id": ID, "alterId": 1}]}]},
+                   "streamSettings": {"network": "grpc", "security": "tls", "grpcSettings": {"serviceName": "proxy", "idle_timeout": 10}}}),
+            json!({"protocol": "trojan", "settings": {"address": "127.0.0.1", "port": 443, "password": "test"},
+                   "streamSettings": {"method": "httpupgrade", "security": "tls", "httpupgradeSettings": {"host": "example.org", "path": "/"}}}),
+            json!({"protocol": "shadowsocks", "settings": {"address": "127.0.0.1", "port": 443, "method": "aes-128-gcm", "password": "test"}}),
+            json!({"protocol": "socks", "settings": {"address": "127.0.0.1", "port": 1080, "user": "test", "pass": "password"}}),
+            json!({"protocol": "http", "settings": {"address": "127.0.0.1", "port": 3128, "user": "test", "pass": "password"},
+                   "streamSettings": {"security": "tls"}}),
+            json!({"protocol": "wireguard", "settings": {"address": ["10.0.0.2"], "reserved": [0, 0, 0],
+                   "secretKey": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
+                   "peers": [{"endpoint": "[2001:db8::1]:51820", "publicKey": "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI="}]}}),
+            json!({"protocol": "freedom"}),
+        ];
+
+        for outbound in fixtures {
+            let protocol = outbound["protocol"].as_str().unwrap();
+            let source = json!({
+                "outbounds": [outbound, {"protocol": "blackhole", "tag": "reject-traffic"}, {"protocol": "dns", "tag": "resolve-dns"}],
+                "routing": {"rules": [
+                    {"domain": ["full:example.net"], "ip": ["geoip:private"], "network": "tcp", "port": "10-20", "outboundTag": "reject-traffic"},
+                    {"inboundTag": ["mixed-in"], "protocol": ["dns"], "outboundTag": "resolve-dns"}
+                ]}
+            });
+            let converted = converter::convert_if_needed(&source.to_string(), true).unwrap();
+            let config: Value = serde_json::from_str(&converted).unwrap();
+            assert!(config["route"]["rules"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|rule| rule["action"] == "reject" && rule["type"] == "logical"));
+            check_with_core(&config, protocol);
+            let profile = Profile {
+                config_json: source.to_string(),
+                ..Default::default()
+            };
+            let config =
+                configuration(&profile, &[], TunnelMode::Proxy, &AppSettings::default()).unwrap();
+            check_with_core(&config, protocol);
+        }
+    }
+
+    #[test]
+    fn imports_hysteria_and_tuic_links_with_their_authentication_and_transport() {
+        let cases = [
+            ("hy2://user:p%40ss+word@[2001:db8::1]:443,5000-5010/?sni=example.org&obfs=salamander&obfs-password=abc%26xyz&insecure=1",
+             "hysteria2", "password", "user:p@ss+word"),
+            ("hysteria://example.org:443?auth=token&peer=example.org", "hysteria", "auth_str", "token"),
+            ("tuic://11111111-1111-1111-1111-111111111111:pass%3D@127.0.0.1:443?sni=example.org",
+             "tuic", "password", "pass="),
+        ];
+        for (uri, kind, key, credential) in cases {
+            let profile = crate::model::profile_from_uri(uri).unwrap();
+            let config =
+                configuration(&profile, &[], TunnelMode::Proxy, &AppSettings::default()).unwrap();
+            let outbound = &config["outbounds"][0];
+            assert_eq!(outbound["type"], kind);
+            assert_eq!(outbound[key], credential);
+            assert_eq!(outbound["tls"]["server_name"], "example.org");
+            if kind == "hysteria2" {
+                assert_eq!(outbound["server"], "2001:db8::1");
+                assert_eq!(outbound["server_ports"], json!(["443:443", "5000:5010"]));
+                assert_eq!(outbound["obfs"]["password"], "abc&xyz");
+                assert_eq!(outbound["tls"]["insecure"], true);
+            }
+            check_with_core(&config, kind);
+        }
+    }
+
+    #[test]
+    fn reports_incompatible_xray_features_before_starting_the_core() {
+        for (outbound, expected) in [
+            (
+                json!({"protocol": "vless", "settings": {"encryption": "mlkem768x25519plus.native.0rtt.key"}}),
+                "VLESS Encryption",
+            ),
+            (
+                json!({"protocol": "vless", "streamSettings": {"method": "mkcp"}}),
+                "mkcp",
+            ),
+            (json!({"protocol": "masque"}), "Unsupported Xray outbound"),
+            (
+                json!({"protocol": "vless", "settings": {"id": "test"}}),
+                "Missing server address",
+            ),
+        ] {
+            let error = converter::convert_if_needed(&outbound.to_string(), true).unwrap_err();
+            assert!(error.contains(expected), "{error}");
+        }
+    }
+
+    fn check_with_core(config: &Value, protocol: &str) {
+        if let Ok(core) = binary() {
+            let mut child = Command::new(core)
+                .args(["check", "--disable-color", "-c", "stdin"])
+                .stdin(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            serde_json::to_writer(child.stdin.take().unwrap(), config).unwrap();
+            let output = child.wait_with_output().unwrap();
+            assert!(
+                output.status.success(),
+                "{protocol}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+
+    #[test]
+    fn converts_xhttp_profile_for_each_tunnel_mode() {
+        let profile = Profile {
+            uri: "vless://11111111-1111-1111-1111-111111111111@example.com:443?type=xhttp&security=tls&path=%2Ftest".into(),
+            ..Default::default()
+        };
+        let settings = AppSettings::default();
+
+        for (mode, expected_types) in [
+            (TunnelMode::Tun, vec!["tun"]),
+            (TunnelMode::Proxy, vec!["mixed"]),
+            (TunnelMode::Mixed, vec!["tun", "mixed"]),
+        ] {
+            let config = configuration(&profile, &[], mode, &settings).unwrap();
+            let types: Vec<_> = config["inbounds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|inbound| inbound["type"].as_str().unwrap())
+                .collect();
+            assert_eq!(types, expected_types);
+            assert_eq!(config["outbounds"][0]["transport"]["type"], "xhttp");
+            assert!(config["outbounds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|outbound| outbound["type"] != "block"));
+            if mode == TunnelMode::Proxy {
+                assert_eq!(config["inbounds"][0]["set_system_proxy"], true);
+            }
+        }
+    }
+
+    #[test]
+    fn split_tunneling_routes_listed_apps_and_domains() {
+        let profile = Profile {
+            uri: "vless://11111111-1111-1111-1111-111111111111@127.0.0.1:443?security=tls".into(),
+            ..Default::default()
+        };
+        let settings = AppSettings {
+            split_tunneling_enabled: true,
+            split_tunneling_apps_mode: "whitelist".into(),
+            split_tunneling_domains_mode: "whitelist".into(),
+            split_tunneling_apps: vec!["chrome.exe".into(), "/usr/bin/firefox".into()],
+            split_tunneling_domains: vec!["https://Example.COM/path".into(), "10.20.30.40".into()],
+            ..Default::default()
+        };
+
+        let config = configuration(&profile, &[], TunnelMode::Tun, &settings).unwrap();
+        let rules = config["route"]["rules"].as_array().unwrap();
+        let split = rules
+            .iter()
+            .find(|rule| rule["type"] == "logical")
+            .expect("split rule");
+        assert_eq!(split["action"], "route");
+        assert_eq!(split["outbound"], "proxy");
+        assert_eq!(config["route"]["final"], "direct");
+        let matchers = split["rules"].as_array().unwrap();
+        assert_eq!(
+            matchers[0]["process_path_regex"],
+            json!([
+                r"(?i)(^|[/\\])chrome(\.exe)?$",
+                r"(?i)(^|[/\\])firefox(\.exe)?$"
+            ])
+        );
+        assert_eq!(matchers[1]["domain_suffix"], json!(["example.com"]));
+        assert_eq!(matchers[2]["ip_cidr"], json!(["10.20.30.40/32"]));
+        assert_eq!(rules[1]["action"], "hijack-dns");
+        assert_eq!(rules[2], *split);
+        assert!(config["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|outbound| outbound["type"] == "direct" && outbound["tag"] == "direct"));
+
+        check_with_core(&config, "split tunneling whitelist");
+
+        let settings = AppSettings {
+            split_tunneling_apps_mode: "blacklist".into(),
+            split_tunneling_domains_mode: "blacklist".into(),
+            ..settings
+        };
+        let config = configuration(&profile, &[], TunnelMode::Tun, &settings).unwrap();
+        let rules = config["route"]["rules"].as_array().unwrap();
+        let split = rules
+            .iter()
+            .find(|rule| rule["type"] == "logical")
+            .expect("split rule");
+        assert_eq!(split["outbound"], "direct");
+        assert_eq!(config["route"]["final"], "proxy");
+
+        check_with_core(&config, "split tunneling blacklist");
+
+        let settings = AppSettings {
+            split_tunneling_apps_mode: "whitelist".into(),
+            split_tunneling_domains_mode: "blacklist".into(),
+            ..settings
+        };
+        let config = configuration(&profile, &[], TunnelMode::Tun, &settings).unwrap();
+        let rules = config["route"]["rules"].as_array().unwrap();
+        let app_rule = rules
+            .iter()
+            .find(|rule| rule["process_path_regex"].is_array())
+            .expect("app split rule");
+        let domain_rule = rules
+            .iter()
+            .find(|rule| rule["type"] == "logical" && rule["rules"][0]["domain_suffix"].is_array())
+            .expect("domain split rule");
+        assert_eq!(app_rule["outbound"], "proxy");
+        assert_eq!(domain_rule["outbound"], "direct");
+        assert!(
+            rules.iter().position(|rule| rule == app_rule).unwrap()
+                > rules.iter().position(|rule| rule == domain_rule).unwrap()
+        );
+        assert_eq!(config["route"]["final"], "direct");
+
+        check_with_core(&config, "split tunneling per-category modes");
+    }
+
+    #[test]
+    fn tls_spoof_requires_a_domain_server_name() {
+        let settings = AppSettings {
+            tls_spoof_enabled: true,
+            tls_spoof_domain: "google.com".into(),
+            tls_spoof_method: "wrong-timestamp".into(),
+            ..Default::default()
+        };
+        let profile = Profile {
+            uri: "vless://11111111-1111-1111-1111-111111111111@example.com:443?security=tls&sni=example.com".into(),
+            ..Default::default()
+        };
+        let config = configuration(&profile, &[], TunnelMode::Tun, &settings).unwrap();
+        let tls = &config["outbounds"][0]["tls"];
+        assert_eq!(tls["spoof"], "google.com");
+        assert_eq!(tls["spoof_method"], "wrong-timestamp");
+        check_with_core(&config, "tls spoof");
+
+        let profile = Profile {
+            uri: "vless://11111111-1111-1111-1111-111111111111@127.0.0.1:443?security=tls".into(),
+            ..Default::default()
+        };
+        let config = configuration(&profile, &[], TunnelMode::Tun, &settings).unwrap();
+        assert!(config["outbounds"][0]["tls"]["spoof"].is_null());
+    }
+
+    #[test]
+    fn advanced_options_produce_a_valid_sing_box_config() {
+        let profile = Profile {
+            uri: "vless://11111111-1111-1111-1111-111111111111@127.0.0.1:443?security=tls".into(),
+            ..Default::default()
+        };
+        let hop = Profile {
+            uri: "socks://hop.example:1080".into(),
+            ..Default::default()
+        };
+        let settings = AppSettings {
+            fragmentation_enabled: true,
+            fragmentation_timeout: 420,
+            mux_enabled: true,
+            mux_padding: true,
+            tls_fingerprint: "firefox".into(),
+            remote_dns: "custom".into(),
+            custom_remote_dns: "tls://dns.example:853".into(),
+            remote_dns_strictly_tun: true,
+            fake_ip_enabled: true,
+            mtu_auto: false,
+            mtu_value: 1350,
+            network_stack: "system".into(),
+            ..Default::default()
+        };
+        let config = configuration(&profile, &[hop], TunnelMode::Tun, &settings).unwrap();
+        assert_eq!(config["inbounds"][0]["mtu"], 1350);
+        assert_eq!(config["inbounds"][0]["stack"], "system");
+        let exit = &config["outbounds"].as_array().unwrap().last().unwrap();
+        assert_eq!(exit["detour"], config["outbounds"][0]["tag"]);
+        assert_eq!(config["route"]["final"], exit["tag"]);
+        assert_eq!(
+            config["outbounds"][0]["tls"]["fragment_fallback_delay"],
+            "420ms"
+        );
+        assert_eq!(
+            config["outbounds"][0]["tls"]["utls"]["fingerprint"],
+            "firefox"
+        );
+        assert_eq!(config["outbounds"][0]["multiplex"]["padding"], true);
+        let remote = config["dns"]["servers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|server| server["tag"] == config["dns"]["final"])
+            .unwrap();
+        assert_eq!(remote["server"], "dns.example");
+        assert_eq!(remote["detour"], exit["tag"]);
+        assert_eq!(
+            config["dns"]["rules"].as_array().unwrap().last().unwrap()["server"],
+            "dns-fakeip"
+        );
+
+        check_with_core(&config, "advanced options");
+    }
+
+    #[test]
+    fn chain_hops_dial_through_the_selected_profile_and_keep_routing_intact() {
+        const ID: &str = "11111111-1111-1111-1111-111111111111";
+        let entry = Profile {
+            config_json: json!({
+                "outbounds": [
+                    {"type": "vless", "tag": "proxy", "server": "127.0.0.1", "server_port": 443,
+                     "uuid": ID, "tls": {"enabled": true, "server_name": "example.org"}},
+                    {"type": "direct", "tag": "direct"}
+                ],
+                "route": {
+                    "final": "direct",
+                    "rules": [{"domain_suffix": ["example.com"], "outbound": "proxy"}]
+                }
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        let grouped = Profile {
+            config_json: json!({
+                "outbounds": [
+                    {"type": "selector", "tag": "select", "outbounds": ["node-a", "node-b"], "default": "node-a"},
+                    {"type": "socks", "tag": "node-a", "server": "hop-a.example", "server_port": 1080},
+                    {"type": "socks", "tag": "node-b", "server": "10.0.0.2", "server_port": 1080},
+                    {"type": "direct", "tag": "direct"}
+                ]
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        let exit = Profile {
+            config_json: json!({
+                "outbounds": [{"type": "hysteria2", "tag": "hy2", "server": "hop-b.example",
+                               "server_port": 443, "password": "secret",
+                               "tls": {"enabled": true, "server_name": "hop-b.example"}}]
+            })
+            .to_string(),
+            ..Default::default()
+        };
+
+        let config = configuration(
+            &entry,
+            &[grouped, exit],
+            TunnelMode::Proxy,
+            &AppSettings::default(),
+        )
+        .unwrap();
+
+        assert_eq!(config["route"]["final"], "direct");
+        assert_eq!(config["route"]["rules"][0]["outbound"], "flare-chain-2");
+
+        let outbounds = config["outbounds"].as_array().unwrap();
+        let find = |tag: &str| {
+            outbounds
+                .iter()
+                .find(|outbound| outbound["tag"] == tag)
+                .unwrap()
+        };
+        let first = find("flare-chain-1");
+        assert_eq!(first["type"], "selector");
+        assert!(first["detour"].is_null());
+        assert_eq!(first["default"], "flare-chain-1-1");
+        assert_eq!(
+            first["outbounds"],
+            json!(["flare-chain-1-1", "flare-chain-1-2"])
+        );
+        for tag in ["flare-chain-1-1", "flare-chain-1-2"] {
+            assert_eq!(find(tag)["detour"], "proxy");
+        }
+        assert_eq!(find("flare-chain-1-1")["domain_resolver"], "flare-local");
+        assert!(find("flare-chain-1-2")["domain_resolver"].is_null());
+
+        let last = find("flare-chain-2");
+        assert_eq!(last["type"], "hysteria2");
+        assert_eq!(last["detour"], "flare-chain-1");
+
+        check_with_core(&config, "proxy chain");
+    }
+}

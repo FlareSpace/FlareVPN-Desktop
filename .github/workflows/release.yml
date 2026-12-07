@@ -1,4 +1,4 @@
-name: "Release Build"
+name: Release
 
 on:
   push:
@@ -6,29 +6,20 @@ on:
       - 'v*'
   workflow_dispatch:
 
-jobs:
-  release:
-    permissions:
-      contents: write
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: 'ubuntu-22.04'
-            args: ''
-          - platform: 'windows-latest'
-            args: ''
+permissions:
+  contents: write
 
-    runs-on: ${{ matrix.platform }}
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
+
+jobs:
+  linux:
+    name: Linux packages
+    runs-on: ubuntu-22.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: lts/*
-          cache: 'npm'
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
@@ -36,121 +27,147 @@ jobs:
       - name: Rust cache
         uses: swatinem/rust-cache@v2
         with:
-          workspaces: './src-tauri -> target'
+          workspaces: '. -> target'
 
       - name: Install Linux system dependencies
-        if: matrix.platform == 'ubuntu-22.04'
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            libwebkit2gtk-4.1-dev \
             build-essential \
+            pkg-config \
             curl \
             wget \
             file \
             libssl-dev \
-            libayatana-appindicator3-dev \
-            librsvg2-dev \
-            patchelf \
-            libcap2-bin \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libwayland-dev \
+            libx11-dev \
+            libx11-xcb-dev \
+            libxcb1-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libxcb-xkb-dev \
+            libvulkan-dev \
+            libegl1-mesa-dev \
+            libgl1-mesa-dev \
+            libfontconfig1-dev \
+            libfreetype6-dev \
+            libdbus-1-dev \
+            libzstd-dev \
+            zstd \
             libarchive-tools \
-            zstd
+            rpm \
+            dpkg-dev \
+            patchelf \
+            desktop-file-utils \
+            libcap2-bin
 
-      - name: Install frontend dependencies
-        run: npm ci
+      - name: Build Obsidian
+        run: cargo build --release --locked
 
-      - name: Build Tauri app and create release
-        uses: tauri-apps/tauri-action@v0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build deb, rpm, Arch package and AppImage
+        run: bash packaging/linux.sh dist
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
         with:
-          tagName: v__VERSION__
-          releaseName: 'Flare VPN v__VERSION__'
-          releaseBody: |
-            # Flare VPN v__VERSION__
+          name: linux
+          path: dist/*
+          if-no-files-found: error
 
-            - Fixes and improves
-          releaseDraft: false
-          prerelease: false
-          args: ${{ matrix.args }}
+  windows:
+    name: Windows build
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-      - name: Build and upload Arch Linux package (.pkg.tar.zst)
-        if: matrix.platform == 'ubuntu-22.04'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: '. -> target'
+
+      - name: Build Obsidian
+        run: cargo build --release --locked
+
+      - name: Package Windows build
+        shell: pwsh
         run: |
-          VERSION=$(node -p "require('./src-tauri/tauri.conf.json').version")
-          DEB_FILE=$(find src-tauri/target/release/bundle/deb -name "*.deb" 2>/dev/null | head -n 1)
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"').Matches[0].Groups[1].Value
+          $folder = "FlareVPN-$version-windows-x64"
+          New-Item -ItemType Directory -Force -Path $folder | Out-Null
+          Copy-Item "target\release\flarevpn-obsidian.exe" $folder
+          Copy-Item "backend\bin\sing-box-x86_64-pc-windows-msvc.exe" $folder
+          Copy-Item "README.md" $folder
+          Compress-Archive -Path "$folder\*" -DestinationPath "FlareVPN-$version-windows-x64.zip" -Force
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Move-Item "FlareVPN-$version-windows-x64.zip" dist
 
-          if [ -z "$DEB_FILE" ]; then
-            echo "Error: .deb package not found in src-tauri/target/release/bundle/deb"
-            exit 1
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish release
+    needs: [linux, windows]
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Resolve release tag
+        id: release
+        run: |
+          tag="${{ github.ref_name }}"
+          if [[ ! "$tag" =~ ^v[0-9] ]]; then
+            version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+            tag="v$version"
           fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
 
-          BUILD_DIR=$(mktemp -d)
-          dpkg-deb -x "$DEB_FILE" "$BUILD_DIR"
+      - name: Publish GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.release.outputs.tag }}
+          name: Flare VPN ${{ steps.release.outputs.version }} Obsidian
+          draft: false
+          prerelease: false
+          fail_on_unmatched_files: true
+          files: |
+            dist/*
+            install.sh
+          body: |
+            ## Flare VPN ${{ steps.release.outputs.version }} Obsidian
 
-          cat << EOF | sed 's/^[ \t]*//' > "$BUILD_DIR/.PKGINFO"
-          pkgname = flarevpn
-          pkgver = ${VERSION}-1
-          pkgdesc = Flare VPN Desktop application
-          url = https://github.com/${{ github.repository }}
-          arch = x86_64
-          license = MIT
-          depend = webkit2gtk-4.1
-          depend = gtk3
-          depend = curl
-          depend = wget
-          depend = libcap
-          depend = libayatana-appindicator
-          EOF
+            A new generation of the Flare VPN desktop client, built natively with GPUI and powered by sing-box.
 
-          cat << 'EOF' | sed 's/^[ \t]*//' > "$BUILD_DIR/.INSTALL"
-          post_install() {
-              for file in /usr/lib/flarevpn/sing-box* /usr/bin/sing-box*; do
-                  if [ -f "$file" ]; then
-                      setcap 'cap_net_admin,cap_net_raw+ep' "$file" || true
-                  fi
-              done
+            ### Install on Linux
 
-              if [ -f "/usr/bin/flarevpn" ]; then
-                  setcap 'cap_net_admin,cap_net_raw+ep' "/usr/bin/flarevpn" || true
-              fi
+            ```bash
+            curl -fsSL https://github.com/FlareSpace/FlareVPN-Desktop/releases/latest/download/install.sh | sh
+            ```
 
-              if [ -d "/etc/polkit-1/rules.d" ]; then
-                  cat > /etc/polkit-1/rules.d/10-flarevpn-resolved.rules << 'POLKIT'
-          polkit.addRule(function(action, subject) {
-              if (action.id.indexOf("org.freedesktop.resolve1.") === 0 &&
-                  subject.local && subject.active) {
-                  return polkit.Result.YES;
-              }
-          });
-          POLKIT
-                  chmod 644 /etc/polkit-1/rules.d/10-flarevpn-resolved.rules || true
-              elif [ -d "/etc/polkit-1/localauthority/50-local.d" ]; then
-                  cat > /etc/polkit-1/localauthority/50-local.d/10-flarevpn-resolved.pkla << 'POLKIT'
-          [FlareVPN resolved permissions]
-          Identity=unix-user:*
-          Action=org.freedesktop.resolve1.*
-          ResultAny=yes
-          ResultInactive=yes
-          ResultActive=yes
-          POLKIT
-              fi
-          }
+            The installer detects your distribution and installs the native package, or falls back to a portable build.
 
-          post_upgrade() {
-              post_install
-          }
-          EOF
+            ### Packages
 
-          PKG_NAME="flarevpn_${VERSION}_x86_64.pkg.tar.zst"
-          bsdtar --uid 0 --gid 0 -c -f - -C "$BUILD_DIR" .PKGINFO .INSTALL usr | zstd -z -19 -T0 > "$PKG_NAME"
-
-          TAG_NAME="${{ github.ref_name }}"
-          if [[ ! "$TAG_NAME" =~ ^v ]]; then
-            TAG_NAME="v${VERSION}"
-          fi
-
-          echo "Uploading $PKG_NAME to release $TAG_NAME..."
-          gh release upload "$TAG_NAME" "$PKG_NAME" --clobber
+            - `flarevpn_${{ steps.release.outputs.version }}_amd64.deb` - Debian, Ubuntu and derivatives
+            - `flarevpn-${{ steps.release.outputs.version }}-1.x86_64.rpm` - Fedora, RHEL and openSUSE
+            - `flarevpn-${{ steps.release.outputs.version }}-1-x86_64.pkg.tar.zst` - Arch Linux
+            - `FlareVPN-${{ steps.release.outputs.version }}-x86_64.AppImage` - universal Linux build
+            - `FlareVPN-${{ steps.release.outputs.version }}-windows-x64.zip` - Windows portable build

@@ -1,0 +1,526 @@
+use std::time::Instant;
+
+use gpui::{
+    div, img, prelude::*, px, rgb, rgba, AnyElement, Context, FontWeight, MouseButton, Pixels,
+    Window,
+};
+
+use crate::app::{FlareVpnApp, HomeDialog, HomeMenu, TunnelMode};
+use crate::model::Subscription;
+
+use super::obsidian::{button, glyph, menu, menu_row, shadow, EMBER};
+
+pub fn menus(
+    app: &FlareVpnApp,
+    side_width: f32,
+    sidebar_top: Pixels,
+    window: &Window,
+    cx: &mut Context<FlareVpnApp>,
+) -> AnyElement {
+    let t = app.strings();
+    let home = &t.home;
+    if let Some(sub_menu) = app.visible_sub_menu() {
+        if let Some(sub) = app
+            .subscriptions
+            .iter()
+            .find(|sub| sub.id == sub_menu.subscription_id)
+        {
+            let open = app.sub_menu.is_some();
+            let progress = if cx.reduce_motion() {
+                if open {
+                    1.
+                } else {
+                    0.
+                }
+            } else {
+                app.sub_menu_progress(Instant::now())
+            };
+            if open || progress > 0. {
+                if progress < 1. {
+                    window.request_animation_frame();
+                }
+                let rows = if sub.is_virtual() { 1. } else { 2. };
+                let width = 185.;
+                let height = 10. + rows * 34.;
+                let reveal = progress * progress * (3. - 2. * progress);
+                let edit_id = sub.id.clone();
+                let delete_id = sub.id.clone();
+                return div()
+                    .absolute()
+                    .left(sub_menu.origin.x)
+                    .top(sub_menu.origin.y)
+                    .w(px(64. + (width - 64.) * reveal))
+                    .h(px(height * reveal))
+                    .opacity(reveal)
+                    .when(progress < 1., |clip| clip.overflow_hidden())
+                    .child(
+                        menu(width)
+                            .occlude()
+                            .left_0()
+                            .top_0()
+                            .when(!sub.is_virtual(), |panel| {
+                                panel.child(
+                                    menu_row("edit-subscription", "edit", home.edit).on_click(
+                                        cx.listener(move |app, _, window, cx| {
+                                            app.open_home_dialog(
+                                                HomeDialog::Edit(edit_id.clone()),
+                                                window,
+                                                cx,
+                                            );
+                                        }),
+                                    ),
+                                )
+                            })
+                            .child(
+                                menu_row("delete-subscription", "close", t.delete)
+                                    .text_color(rgb(0xd97f76))
+                                    .on_click(cx.listener(move |app, _, _, cx| {
+                                        app.close_sub_menu(cx);
+                                        app.delete_subscription(delete_id.clone(), cx);
+                                    })),
+                            ),
+                    )
+                    .into_any_element();
+            }
+        }
+    }
+
+    let open = app.home_menu == Some(HomeMenu::Add);
+    let width = 185.;
+    let panel = menu(width)
+        .when(open, |panel| panel.occlude())
+        .child(
+            menu_row("import-clipboard", "clipboard", t.clipboard_button)
+                .tab_stop(open)
+                .when(open, |row| {
+                    row.on_click(cx.listener(|app, _, _, cx| {
+                        app.close_home_menus(cx);
+                        app.import_from_clipboard(cx);
+                    }))
+                }),
+        )
+        .child(
+            menu_row("import-manual", "edit", home.manual)
+                .tab_stop(open)
+                .when(open, |row| {
+                    row.on_click(cx.listener(|app, _, window, cx| {
+                        app.open_home_dialog(HomeDialog::Import, window, cx);
+                    }))
+                }),
+        );
+    div()
+        .absolute()
+        .top(if sidebar_top > px(0.) {
+            sidebar_top + px(89.)
+        } else {
+            px(95.)
+        })
+        .left(px(side_width - 200.))
+        .w(px(width))
+        .children(reveal_menu(
+            app,
+            HomeMenu::Add,
+            (width, 80.),
+            panel,
+            window,
+            cx,
+        ))
+        .into_any_element()
+}
+
+pub fn settings_menu(
+    app: &FlareVpnApp,
+    window: &Window,
+    cx: &mut Context<FlareVpnApp>,
+) -> Option<AnyElement> {
+    let open = app.home_menu == Some(HomeMenu::App);
+    let width = 185.;
+    let t = app.strings();
+    let mut panel = menu(width).when(open, |panel| panel.occlude());
+
+    for (id, icon, label) in [
+        ("open-settings", "settings", t.settings),
+        ("open-journal", "log", t.home.journal),
+        ("open-about", "info", t.about),
+    ] {
+        if id == "open-about" {
+            panel = panel.child(div().h(px(1.)).bg(rgba(0xffffff10)).m(px(4.)));
+        }
+        panel = panel.child(menu_row(id, icon, label).tab_stop(open).when(open, |row| {
+            row.on_click(cx.listener(move |app, _, window, cx| match id {
+                "open-settings" => app.open_settings(None, window, cx),
+                "open-journal" => app.open_home_dialog(HomeDialog::Journal, window, cx),
+                "open-about" => app.open_home_dialog(HomeDialog::About, window, cx),
+                _ => {}
+            }))
+        }));
+    }
+
+    reveal_menu(app, HomeMenu::App, (width, 123.), panel, window, cx)
+}
+
+pub fn mode_menu(
+    app: &FlareVpnApp,
+    window: &Window,
+    cx: &mut Context<FlareVpnApp>,
+) -> Option<AnyElement> {
+    let open = app.home_menu == Some(HomeMenu::Mode);
+    let width = 156.;
+    let t = app.strings();
+    let mut panel = menu(width).occlude();
+    for (id, mode, label) in [
+        ("tun", TunnelMode::Tun, t.mode_tun),
+        ("proxy", TunnelMode::Proxy, t.mode_proxy),
+        ("mixed", TunnelMode::Mixed, t.mode_mixed),
+    ] {
+        panel = panel.child(
+            menu_row(id, mode.icon(), label)
+                .when(mode == app.tunnel_mode, |row| row.text_color(rgb(0xeec3a4)))
+                .when(open, |row| {
+                    row.on_click(cx.listener(move |app, _, _, cx| app.set_tunnel_mode(mode, cx)))
+                }),
+        );
+    }
+
+    reveal_menu(app, HomeMenu::Mode, (width, 114.), panel, window, cx)
+}
+
+fn reveal_menu(
+    app: &FlareVpnApp,
+    menu: HomeMenu,
+    (width, height): (f32, f32),
+    panel: gpui::Div,
+    window: &Window,
+    cx: &Context<FlareVpnApp>,
+) -> Option<AnyElement> {
+    let open = app.home_menu == Some(menu);
+    let progress = if cx.reduce_motion() {
+        if open {
+            1.
+        } else {
+            0.
+        }
+    } else {
+        app.home_menu_progress(menu, Instant::now())
+    };
+    if !open && progress == 0. {
+        return None;
+    }
+    let animating = progress < 1.;
+    if animating {
+        window.request_animation_frame();
+    }
+
+    let reveal = progress * progress * (3. - 2. * progress);
+    Some(
+        div()
+            .absolute()
+            .right_0()
+            .when(menu == HomeMenu::Add, |clip| clip.top_0())
+            .when(menu != HomeMenu::Add, |clip| {
+                clip.bottom(gpui::relative(1.)).mb(px(5. * reveal))
+            })
+            .w(px(64. + (width - 64.) * reveal))
+            .h(px(height * reveal))
+            .opacity(reveal)
+            .when(animating, |clip| clip.overflow_hidden())
+            .child(
+                panel
+                    .right_0()
+                    .when(menu == HomeMenu::Add, |panel| panel.top_0())
+                    .when(menu != HomeMenu::Add, |panel| panel.bottom_0()),
+            )
+            .into_any_element(),
+    )
+}
+
+pub fn dialog(
+    app: &FlareVpnApp,
+    window: &Window,
+    cx: &mut Context<FlareVpnApp>,
+) -> Option<AnyElement> {
+    let dialog = app.home_dialog.as_ref()?;
+    let progress = |value: f32| value * value * (3. - 2. * value);
+    let reduce_motion = cx.reduce_motion();
+    let enter = if reduce_motion {
+        1.
+    } else {
+        progress(app.home_dialog_enter_progress())
+    };
+    let exit = if reduce_motion {
+        f32::from(app.home_dialog_closing)
+    } else {
+        progress(app.home_dialog_exit_progress())
+    };
+    if !reduce_motion && (enter < 1. || (app.home_dialog_closing && exit < 1.)) {
+        window.request_animation_frame();
+    }
+    let opacity = enter * (1. - exit);
+    let t = app.strings();
+    let home = &t.home;
+    let title = match dialog {
+        HomeDialog::Import => home.add_manually,
+        HomeDialog::Edit(_) => home.edit,
+        HomeDialog::About => t.about,
+        HomeDialog::Journal => home.journal,
+    };
+
+    let mut panel = div()
+        .id("obsidian-dialog")
+        .role(gpui::Role::Dialog)
+        .aria_label(title)
+        .w_full()
+        .max_w(px(if matches!(dialog, HomeDialog::Journal) {
+            460.
+        } else {
+            370.
+        }))
+        .p(px(20.))
+        .flex()
+        .flex_col()
+        .rounded(px(12.))
+        .border_1()
+        .border_color(rgb(0x555059))
+        .bg(rgb(0x242228))
+        .shadow(vec![shadow(24., 70., 0., 0x00000088)])
+        .occlude()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .mb(px(16.))
+                .text_size(px(17.))
+                .line_height(px(22.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .when(matches!(dialog, HomeDialog::About), |title| {
+                    title.child(img("icons/app.png").size(px(21.)).flex_none())
+                })
+                .child(title),
+        );
+
+    match dialog {
+        HomeDialog::Import => {
+            panel = panel.child(dialog_input(app, "dialog_source", home.source));
+        }
+        HomeDialog::Edit(id) => {
+            panel = panel
+                .child(dialog_input(app, "dialog_name", home.subscription_name))
+                .child(dialog_input(app, "dialog_url", home.subscription_url));
+            if let Some(sub) = app.subscriptions.iter().find(|sub| &sub.id == id) {
+                panel = panel.when_some(support_links(app, sub, cx), |panel, links| {
+                    panel.child(links)
+                });
+            }
+        }
+        HomeDialog::About => {
+            panel = panel
+                .child(
+                    div()
+                        .mb(px(9.))
+                        .text_size(px(20.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(format!("Flare VPN {} Obsidian", env!("CARGO_PKG_VERSION"))),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(0xb5afb6))
+                        .child(t.about_description),
+                );
+        }
+        HomeDialog::Journal => {
+            panel = panel.child(
+                div()
+                    .id("journal-scroll")
+                    .max_h(px(240.))
+                    .overflow_y_scroll()
+                    .p(px(9.))
+                    .rounded(px(6.))
+                    .bg(rgb(0x17161a))
+                    .text_size(px(12.))
+                    .line_height(px(19.))
+                    .text_color(rgb(0xb5afb6))
+                    .when(app.journal.is_empty(), |element| {
+                        element.child(home.journal_empty)
+                    })
+                    .children(
+                        app.journal
+                            .iter()
+                            .rev()
+                            .map(|message| div().child(message.clone())),
+                    ),
+            );
+        }
+    };
+
+    let submit = match dialog {
+        HomeDialog::Import => Some(home.add),
+        HomeDialog::Edit(_) => Some(home.save),
+        _ => None,
+    };
+    let close = if submit.is_some() {
+        home.cancel
+    } else {
+        t.close
+    };
+    panel = panel.child(
+        div()
+            .mt(px(20.))
+            .flex()
+            .justify_end()
+            .gap(px(8.))
+            .child(
+                dialog_button("dismiss-dialog", close, submit.is_none())
+                    .on_click(cx.listener(|app, _, window, cx| app.close_home_dialog(window, cx))),
+            )
+            .when_some(submit, |actions, label| {
+                actions.child(
+                    dialog_button("submit-dialog", label, true).on_click(
+                        cx.listener(|app, _, window, cx| app.submit_home_dialog(window, cx)),
+                    ),
+                )
+            }),
+    );
+
+    Some(
+        div()
+            .id("dialog-backdrop")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .px(px(16.))
+            .bg(rgba(0x050507b0))
+            .opacity(opacity)
+            .occlude()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|app, _, window, cx| {
+                    app.close_home_dialog(window, cx);
+                }),
+            )
+            .child(panel.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()))
+            .into_any_element(),
+    )
+}
+
+fn support_links(
+    app: &FlareVpnApp,
+    sub: &Subscription,
+    cx: &mut Context<FlareVpnApp>,
+) -> Option<AnyElement> {
+    let entries = [
+        ("support-web", "chrome", sub.web_page_url.as_str()),
+        ("support-telegram", "telegram", sub.support_url.as_str()),
+    ]
+    .into_iter()
+    .filter(|(_, _, url)| !url.trim().is_empty())
+    .collect::<Vec<_>>();
+    if entries.is_empty() {
+        return None;
+    }
+
+    let mut section = div()
+        .mb(px(12.))
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .text_size(px(12.))
+        .child(
+            div()
+                .text_color(rgb(0xb5afb6))
+                .child(app.strings().home.support),
+        );
+
+    for (id, icon, url) in entries {
+        let label = format_support_url(url);
+        let target = label.clone();
+        section = section.child(
+            button(id)
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .h(px(38.))
+                .px(px(12.))
+                .rounded(px(6.))
+                .border_1()
+                .border_color(rgba(0xc9957326))
+                .bg(rgba(0xc995730d))
+                .hover(|style| style.bg(rgba(0xc995731f)))
+                .active(|style| style.bg(rgba(0xc995732b)))
+                .on_click(cx.listener(move |_, _, _, cx| cx.open_url(&target)))
+                .child(glyph(icon, 18., 0xf2efeb))
+                .child(div().flex_1().min_w(px(0.)).truncate().child(label)),
+        );
+    }
+
+    Some(section.into_any_element())
+}
+
+fn format_support_url(url: &str) -> String {
+    let url = url.trim();
+    if url.starts_with("http://") || url.starts_with("https://") || url.starts_with("tg://") {
+        return url.to_string();
+    }
+    match url.strip_prefix('@') {
+        Some(handle) => format!("tg://resolve?domain={handle}"),
+        None => format!("https://{url}"),
+    }
+}
+
+fn dialog_input(app: &FlareVpnApp, key: &'static str, label: &'static str) -> impl IntoElement {
+    let input = app.input(key);
+    div()
+        .mb(px(12.))
+        .flex()
+        .flex_col()
+        .gap(px(7.))
+        .text_size(px(12.))
+        .child(div().text_color(rgb(0xb5afb6)).child(label))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .h(px(36.))
+                .px(px(9.))
+                .rounded(px(6.))
+                .border_1()
+                .bg(rgb(0x17161a))
+                .border_color(rgba(if app.input_focused(input) {
+                    0xc995735f
+                } else {
+                    0xffffff17
+                }))
+                .child(div().flex_1().min_w(px(0.)).child(input.clone())),
+        )
+}
+
+fn dialog_button(
+    id: &'static str,
+    label: &'static str,
+    primary: bool,
+) -> gpui::Stateful<gpui::Div> {
+    button(id)
+        .px(px(13.))
+        .py(px(8.))
+        .rounded(px(6.))
+        .border_1()
+        .text_size(px(12.))
+        .cursor_pointer()
+        .when(primary, |element| {
+            element
+                .bg(rgb(0xe9b38e))
+                .border_color(rgb(0xe9b38e))
+                .text_color(rgb(0x29201c))
+                .font_weight(FontWeight::SEMIBOLD)
+                .hover(|style| style.bg(rgb(EMBER)))
+        })
+        .when(!primary, |element| {
+            element
+                .border_color(rgba(0xffffff18))
+                .hover(|style| style.bg(rgba(0xffffff08)))
+        })
+        .child(label)
+}

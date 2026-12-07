@@ -1,0 +1,102 @@
+use gpui::{div, prelude::*, px, AnyElement, CursorStyle, Div, MouseButton, ResizeEdge, Stateful};
+
+pub fn render() -> AnyElement {
+    div()
+        .absolute()
+        .top(px(0.0))
+        .left(px(0.0))
+        .right(px(0.0))
+        .bottom(px(0.0))
+        // Edges first, then corners, so the corners win where they overlap.
+        .child(
+            resize_handle("resize-top", ResizeEdge::Top, CursorStyle::ResizeUpDown)
+                .top(px(0.0))
+                .left(px(12.0))
+                .right(px(12.0))
+                .h(px(6.0)),
+        )
+        .child(
+            resize_handle(
+                "resize-bottom",
+                ResizeEdge::Bottom,
+                CursorStyle::ResizeUpDown,
+            )
+            .bottom(px(0.0))
+            .left(px(12.0))
+            .right(px(12.0))
+            .h(px(6.0)),
+        )
+        .child(
+            resize_handle(
+                "resize-left",
+                ResizeEdge::Left,
+                CursorStyle::ResizeLeftRight,
+            )
+            .top(px(12.0))
+            .bottom(px(12.0))
+            .left(px(0.0))
+            .w(px(6.0)),
+        )
+        .child(
+            resize_handle(
+                "resize-right",
+                ResizeEdge::Right,
+                CursorStyle::ResizeLeftRight,
+            )
+            .top(px(12.0))
+            .bottom(px(12.0))
+            .right(px(0.0))
+            .w(px(6.0)),
+        )
+        .child(
+            resize_handle(
+                "resize-north-west",
+                ResizeEdge::TopLeft,
+                CursorStyle::ResizeUpLeftDownRight,
+            )
+            .top(px(0.0))
+            .left(px(0.0))
+            .size(px(12.0)),
+        )
+        .child(
+            resize_handle(
+                "resize-north-east",
+                ResizeEdge::TopRight,
+                CursorStyle::ResizeUpRightDownLeft,
+            )
+            .top(px(0.0))
+            .right(px(0.0))
+            .size(px(12.0)),
+        )
+        .child(
+            resize_handle(
+                "resize-south-west",
+                ResizeEdge::BottomLeft,
+                CursorStyle::ResizeUpRightDownLeft,
+            )
+            .bottom(px(0.0))
+            .left(px(0.0))
+            .size(px(12.0)),
+        )
+        .child(
+            resize_handle(
+                "resize-south-east",
+                ResizeEdge::BottomRight,
+                CursorStyle::ResizeUpLeftDownRight,
+            )
+            .bottom(px(0.0))
+            .right(px(0.0))
+            .size(px(12.0)),
+        )
+        .into_any_element()
+}
+
+fn resize_handle(id: &'static str, edge: ResizeEdge, cursor: CursorStyle) -> Stateful<Div> {
+    div()
+        .id(id)
+        .absolute()
+        .cursor(cursor)
+        .on_mouse_down(MouseButton::Left, move |_, window, _| {
+            window.start_window_resize(edge);
+        })
+}

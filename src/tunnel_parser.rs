@@ -1,0 +1,12 @@
+#[path = "../backend/src/parser/converter.rs"]
+pub mod converter;
+#[path = "../backend/src/parser/dns.rs"]
+pub mod dns;
+#[path = "../backend/src/parser/inbound.rs"]
+pub mod inbound;
+#[path = "../backend/src/parser/outbound.rs"]
+pub mod outbound;
+#[path = "../backend/src/parser/protocol.rs"]
+pub mod protocol;
+#[path = "../backend/src/parser/uri.rs"]
+pub mod uri;

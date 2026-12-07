@@ -1,48 +1,44 @@
-import fs from 'fs';
-import path from 'path';
-import https from 'https';
-import { execSync } from 'child_process';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-const url = 'https://github.com/SagerNet/sing-box/releases/download/v1.13.13/sing-box-1.13.13-windows-amd64.zip';
-const destZip = 'sing-box.zip';
+const version = '1.14.8';
+const root = fileURLToPath(new URL('.', import.meta.url));
+const source = resolve(process.argv[2] ?? join(root, '..', 'sing-box-flare'));
+const revision = execFileSync('git', ['describe', '--tags', '--always'], {
+    cwd: source,
+    encoding: 'utf8',
+}).trim();
+if (revision !== `v${version}` && !revision.startsWith(`v${version}-`)) {
+    throw new Error(`Expected sing-box v${version}, found ${revision}`);
+}
+const destination = join(root, 'backend', 'bin');
+const tags = readFileSync(join(source, 'release', 'DEFAULT_BUILD_TAGS_OTHERS'), 'utf8').trim();
+const releaseFlags = readFileSync(join(source, 'release', 'LDFLAGS'), 'utf8').trim();
+const flags = `-X github.com/sagernet/sing-box/constant.Version=${version} ${releaseFlags} -s -w -buildid=`;
+const targets = [
+    ['linux', 'sing-box-x86_64-unknown-linux-gnu'],
+    ['windows', 'sing-box-x86_64-pc-windows-msvc.exe'],
+];
 
-console.log(`Downloading ${url}...`);
-
-https.get(url, (res) => {
-    if (res.statusCode === 302 || res.statusCode === 301) {
-        https.get(res.headers.location, (res2) => {
-            const file = fs.createWriteStream(destZip);
-            res2.pipe(file);
-            file.on('finish', () => {
-                file.close();
-                console.log('Downloaded zip.');
-                extractZip();
-            });
+mkdirSync(destination, { recursive: true });
+const staging = mkdtempSync(join(destination, '.build-'));
+try {
+    for (const [platform, filename] of targets) {
+        execFileSync(process.env.GO_BINARY || 'go', [
+            'build', '-trimpath', '-tags', tags, '-ldflags', flags,
+            '-o', join(staging, filename), './cmd/sing-box',
+        ], {
+            cwd: source,
+            env: { ...process.env, GOOS: platform, GOARCH: 'amd64', CGO_ENABLED: '0' },
+            stdio: 'inherit',
         });
     }
-});
 
-function extractZip() {
-    console.log('Extracting zip...');
-    try {
-        execSync('powershell.exe -NoProfile -Command "Expand-Archive -Path sing-box.zip -DestinationPath sing-box-extract -Force"');
-        const srcExe = path.join('sing-box-extract', 'sing-box-1.13.13-windows-amd64', 'sing-box.exe');
-        
-
-        const destDir = path.join('src-tauri', 'bin');
-        if (!fs.existsSync(destDir)) {
-            fs.mkdirSync(destDir, { recursive: true });
-        }
-        
-        const destExe = path.join(destDir, 'sing-box-x86_64-pc-windows-msvc.exe');
-        fs.copyFileSync(srcExe, destExe);
-        console.log(`Copied binary to ${destExe}`);
-        
-
-        fs.unlinkSync('sing-box.zip');
-        execSync('cmd.exe /c "rmdir /S /Q sing-box-extract"');
-        console.log('Done.');
-    } catch (e) {
-        console.error('Error extracting:', e.message);
+    for (const [, filename] of targets) {
+        renameSync(join(staging, filename), join(destination, filename));
     }
+} finally {
+    rmSync(staging, { recursive: true, force: true });
 }

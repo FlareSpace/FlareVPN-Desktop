@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 550 443" >
+<defs><radialGradient id="ember">
+<stop stop-color="#b86e3d" stop-opacity=".14"/>
+<stop offset=".43" stop-color="#a56a40" stop-opacity=".067"/>
+<stop offset="1" stop-color="#a56a40" stop-opacity="0"/>
+</radialGradient></defs>
+<ellipse cx="275" cy="217" rx="286" ry="133" fill="url(#ember)"/>
+</svg>

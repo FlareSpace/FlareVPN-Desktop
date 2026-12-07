@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Flare VPN
+GenericName=VPN Client
+Comment=Fast and secure VPN client with sing-box
+Exec=flarevpn-obsidian
+Icon=com.flare.vpn
+Terminal=false
+Categories=Network;Security;
+Keywords=vpn;proxy;vless;vmess;shadowsocks;hysteria;wireguard;
+StartupNotify=true
+StartupWMClass=com.flare.vpn

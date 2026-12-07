@@ -1,0 +1,119 @@
+use gpui::{
+    div, img, linear_color_stop, linear_gradient, point, prelude::*, px, rgb, rgba, svg, BoxShadow,
+    Div, ElementId, ObjectFit, Stateful, StyledImage,
+};
+
+pub const TEXT: u32 = 0xf2efeb;
+pub const EMBER: u32 = 0xefb28c;
+
+pub fn glyph(name: &str, size: f32, color: u32) -> gpui::Svg {
+    svg()
+        .path(format!("obsidian/{name}.svg"))
+        .size(px(size))
+        .flex_none()
+        .text_color(rgb(color))
+}
+
+pub fn artwork(name: &str) -> gpui::Img {
+    img(format!("obsidian/{name}.svg")).object_fit(ObjectFit::Fill)
+}
+
+pub fn gradient(angle: f32, start: u32, end: u32) -> gpui::Background {
+    linear_gradient(
+        angle,
+        linear_color_stop(rgba(start), 0.0),
+        linear_color_stop(rgba(end), 1.0),
+    )
+}
+
+pub fn shadow(y: f32, blur: f32, spread: f32, color: u32) -> BoxShadow {
+    BoxShadow {
+        inset: false,
+        color: rgba(color).into(),
+        offset: point(px(0.), px(y)),
+        blur_radius: px(blur),
+        spread_radius: px(spread),
+    }
+}
+
+pub fn button(id: impl Into<ElementId>) -> Stateful<Div> {
+    div()
+        .id(id)
+        .role(gpui::Role::Button)
+        .focusable()
+        .tab_stop(true)
+        .cursor_pointer()
+        .focus_visible(|style| style.shadow(vec![shadow(0., 0., 1., 0xefb28cff)]))
+}
+
+pub fn icon_button(
+    id: &'static str,
+    label: &'static str,
+    width: f32,
+    height: f32,
+) -> Stateful<Div> {
+    icon_button_without_tooltip(id, label, width, height).tooltip(move |window, cx| {
+        gpui_kit::component::tooltip::Tooltip::new(label).build(window, cx)
+    })
+}
+
+pub fn icon_button_without_tooltip(
+    id: &'static str,
+    label: &'static str,
+    width: f32,
+    height: f32,
+) -> Stateful<Div> {
+    button(id)
+        .aria_label(label)
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .w(px(width))
+        .h(px(height))
+        .rounded(px(6.))
+        .cursor_pointer()
+        .hover(move |style| {
+            let style = style.bg(rgba(0xffffff0b));
+            if id == "add-profile" {
+                style.border_color(rgba(0xe4aa8440))
+            } else {
+                style
+            }
+        })
+        .active(|style| style.bg(rgba(0xffffff14)))
+}
+
+pub fn menu(width: f32) -> Div {
+    div()
+        .absolute()
+        .w(px(width))
+        .p(px(5.))
+        .flex()
+        .flex_col()
+        .rounded(px(8.))
+        .border_1()
+        .border_color(rgb(0x4a464d))
+        .bg(rgb(0x26242a))
+        .shadow(vec![shadow(12., 30., 0., 0x00000088)])
+}
+
+pub fn menu_row(
+    id: impl Into<ElementId>,
+    icon: &str,
+    label: impl Into<gpui::SharedString>,
+) -> Stateful<Div> {
+    button(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(9.))
+        .h(px(34.))
+        .px(px(9.))
+        .rounded(px(5.))
+        .text_size(px(12.))
+        .cursor_pointer()
+        .hover(|style| style.bg(rgba(0xffffff0a)).text_color(rgb(0xffdec7)))
+        .child(glyph(icon, 16., 0xa9a2ab))
+        .child(label.into())
+}
