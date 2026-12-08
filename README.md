@@ -5,6 +5,8 @@
 
 Flare VPN is a fast and secure desktop VPN client built natively with GPUI and powered by a custom sing-box core. Obsidian is the 2.0 generation of the desktop app: no webview, no web runtime, a native window and a native tray.
 
+![Flare VPN 2.0 Obsidian](images/obsidian-2.0.0.png)
+
 ## Features
 
 - Native GPUI interface for Windows and Linux
@@ -13,7 +15,7 @@ Flare VPN is a fast and secure desktop VPN client built natively with GPUI and p
 - Subscriptions, profile management, latency checks and split tunneling
 - Proxy chains, fragmentation, multiplexing and FakeIP
 - Native tray integration and close-to-tray behavior
-- Portable AppImage that starts without extra desktop dependencies
+- Portable AppImage with no web runtime or bundled browser
 
 ## Install
 
@@ -77,7 +79,7 @@ The script writes the `.deb`, `.rpm`, Arch package and AppImage to `dist/`.
 
 ## Data
 
-Obsidian keeps settings and subscriptions in the `flarevpn-gpui` data directory, so existing installations retain their profiles.
+Obsidian keeps settings and subscriptions in the `flarevpn-gpui` data directory, so existing installations retain their profiles. Newer builds migrate this directory to `flarevpn-obsidian` on first launch.
 
 ## Telegram
 
