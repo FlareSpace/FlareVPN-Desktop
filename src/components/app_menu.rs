@@ -1,15 +1,16 @@
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui::{
-    div, img, prelude::*, px, rgb, rgba, AnyElement, Context, FontWeight, MouseButton, Pixels,
-    Window,
+    div, ease_out_quint, img, prelude::*, px, rgb, rgba, svg, Animation, AnimationExt as _,
+    AnyElement, Context, FontWeight, MouseButton, Pixels, SharedString, Window,
 };
 
-use crate::app::{FlareVpnApp, HomeDialog, HomeMenu, TunnelMode};
+use crate::app::{FlareVpnApp, HomeDialog, HomeMenu, JournalTab, TunnelMode};
+use crate::journal::{parse_line, LogEntry, LogLevel};
 use crate::model::Subscription;
 use crate::theme as colors;
 
-use super::obsidian::{button, glyph, menu, menu_row, shadow};
+use super::obsidian::{button, glyph, gradient, icon_button, menu, menu_row, shadow};
 
 pub fn menus(
     app: &FlareVpnApp,
@@ -186,14 +187,14 @@ fn profile_menu(
                             },
                         )),
                     )
+                    .child(menu_row("profile-link", "link", t.home.link).on_click(
+                        cx.listener(move |app, _, _, cx| app.copy_profile_link(&profile_id, cx)),
+                    ))
                     .child(
-                        menu_row("profile-link", "link", t.home.link).on_click(cx.listener(
-                            move |app, _, _, cx| app.copy_profile_link(&profile_id, cx),
+                        menu_row("profile-qr", "qr", t.home.qr_code).on_click(cx.listener(
+                            move |app, _, window, cx| app.open_profile_qr(&qr_id, window, cx),
                         )),
-                    )
-                    .child(menu_row("profile-qr", "qr", t.home.qr_code).on_click(cx.listener(
-                        move |app, _, window, cx| app.open_profile_qr(&qr_id, window, cx),
-                    ))),
+                    ),
             )
             .into_any_element(),
     )
@@ -347,7 +348,7 @@ pub fn dialog(
         .top(px((1. - enter) * 10.))
         .w_full()
         .max_w(px(match dialog {
-            HomeDialog::Journal => 460.,
+            HomeDialog::Journal => 560.,
             HomeDialog::QrCode(_) => 300.,
             _ => 370.,
         }))
@@ -372,7 +373,37 @@ pub fn dialog(
                 .when(matches!(dialog, HomeDialog::About), |title| {
                     title.child(img("icons/app.png").size(px(21.)).flex_none())
                 })
-                .child(title),
+                .child(title)
+                .when(matches!(dialog, HomeDialog::Journal), |row| {
+                    row.child(div().flex_1())
+                        .child(journal_tab_pill(app, cx))
+                        .child(
+                            div()
+                                .ml(px(8.))
+                                .flex()
+                                .items_center()
+                                .gap(px(2.))
+                                .child(
+                                    icon_button("journal-copy", home.journal_copy, 28., 28.)
+                                        .child(glyph("copy", 15., colors::TEXT_SECONDARY))
+                                        .on_click(
+                                            cx.listener(|app, _, _, cx| app.copy_journal(cx)),
+                                        ),
+                                )
+                                .child(
+                                    icon_button("journal-clear", home.journal_clear, 28., 28.)
+                                        .child(
+                                            svg()
+                                                .path("icons/trash.svg")
+                                                .size(px(14.))
+                                                .text_color(rgb(colors::TEXT_SECONDARY)),
+                                        )
+                                        .on_click(
+                                            cx.listener(|app, _, _, cx| app.clear_journal(cx)),
+                                        ),
+                                ),
+                        )
+                }),
         );
 
     match dialog {
@@ -391,18 +422,15 @@ pub fn dialog(
         }
         HomeDialog::QrCode(id) => {
             panel = panel.child(
-                div()
-                    .flex()
-                    .justify_center()
-                    .child(
-                        div()
-                            .p(px(10.))
-                            .rounded(px(14.))
-                            .bg(rgb(0xffffff))
-                            .when_some(app.qr_image(id), |frame, image| {
-                                frame.child(img(image).size(px(220.)).flex_none())
-                            }),
-                    ),
+                div().flex().justify_center().child(
+                    div()
+                        .p(px(10.))
+                        .rounded(px(14.))
+                        .bg(rgb(0xffffff))
+                        .when_some(app.qr_image(id), |frame, image| {
+                            frame.child(img(image).size(px(220.)).flex_none())
+                        }),
+                ),
             );
         }
         HomeDialog::About => {
@@ -422,27 +450,15 @@ pub fn dialog(
                 );
         }
         HomeDialog::Journal => {
-            panel = panel.child(
-                div()
-                    .id("journal-scroll")
-                    .max_h(px(240.))
-                    .overflow_y_scroll()
-                    .p(px(9.))
-                    .rounded(px(6.))
-                    .bg(rgb(0x17161a))
-                    .text_size(px(12.))
-                    .line_height(px(19.))
-                    .text_color(rgb(0xb5afb6))
-                    .when(app.journal.is_empty(), |element| {
-                        element.child(home.journal_empty)
-                    })
-                    .children(
-                        app.journal
-                            .iter()
-                            .rev()
-                            .map(|message| div().child(message.clone())),
-                    ),
-            );
+            let entries = match app.journal_tab {
+                JournalTab::App => app
+                    .journal
+                    .iter()
+                    .map(|line| parse_line(line, LogLevel::Info))
+                    .collect(),
+                JournalTab::Core => app.core_log.entries(),
+            };
+            panel = panel.child(journal_list(entries, home.journal_empty));
         }
     };
 
@@ -479,11 +495,9 @@ pub fn dialog(
                     ),
                 )
                 .when_some(submit, |actions, label| {
-                    actions.child(
-                        dialog_button("submit-dialog", label, true).on_click(
-                            cx.listener(|app, _, window, cx| app.submit_home_dialog(window, cx)),
-                        ),
-                    )
+                    actions.child(dialog_button("submit-dialog", label, true).on_click(
+                        cx.listener(|app, _, window, cx| app.submit_home_dialog(window, cx)),
+                    ))
                 }),
         );
     }
@@ -628,4 +642,209 @@ fn dialog_button(
                 .hover(|style| style.bg(rgba(0xffffff08)))
         })
         .child(label)
+}
+
+fn journal_tab_pill(app: &FlareVpnApp, cx: &mut Context<FlareVpnApp>) -> AnyElement {
+    let core = app.journal_tab == JournalTab::Core;
+    let target = if core { 0.5 } else { 0.0 };
+    let from = if core { 0.0 } else { 0.5 };
+
+    let indicator = div()
+        .absolute()
+        .top(px(0.))
+        .left(gpui::relative(target))
+        .w(gpui::relative(0.5))
+        .h_full()
+        .rounded(px(7.))
+        .bg(gradient(
+            120.,
+            colors::accent_alpha(0x33),
+            colors::accent_alpha(0x18),
+        ))
+        .border_1()
+        .border_color(rgba(colors::accent_alpha(0x44)));
+    let indicator = if app.journal_tab_gen > 0 && !cx.reduce_motion() {
+        indicator
+            .with_animation(
+                SharedString::from(format!(
+                    "journal-tab-indicator-{}-{}",
+                    app.journal_tab_gen, core as u64
+                )),
+                Animation::new(Duration::from_millis(220)).with_easing(ease_out_quint()),
+                move |element, delta| element.left(gpui::relative(from + (target - from) * delta)),
+            )
+            .into_any_element()
+    } else {
+        indicator.into_any_element()
+    };
+
+    div()
+        .p(px(4.))
+        .rounded(px(10.))
+        .bg(rgb(colors::BG_PRIMARY))
+        .border_1()
+        .border_color(colors::BORDER)
+        .child(
+            div()
+                .relative()
+                .flex()
+                .items_center()
+                .h(px(30.))
+                .w(px(196.))
+                .child(indicator)
+                .child(journal_tab_button(
+                    "journal-tab-app",
+                    "App",
+                    !core,
+                    JournalTab::App,
+                    cx,
+                ))
+                .child(journal_tab_button(
+                    "journal-tab-core",
+                    "SingBox",
+                    core,
+                    JournalTab::Core,
+                    cx,
+                )),
+        )
+        .into_any_element()
+}
+
+fn journal_tab_button(
+    id: &'static str,
+    label: &'static str,
+    active: bool,
+    tab: JournalTab,
+    cx: &mut Context<FlareVpnApp>,
+) -> AnyElement {
+    button(id)
+        .flex()
+        .flex_1()
+        .h_full()
+        .items_center()
+        .justify_center()
+        .rounded(px(7.))
+        .text_size(px(11.5))
+        .font_weight(if active {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::MEDIUM
+        })
+        .text_color(rgb(if active {
+            colors::TEXT_PRIMARY
+        } else {
+            colors::TEXT_SECONDARY
+        }))
+        .on_click(cx.listener(move |app, _, _, cx| app.set_journal_tab(tab, cx)))
+        .child(label)
+        .into_any_element()
+}
+
+fn journal_list(entries: Vec<LogEntry>, empty: &'static str) -> AnyElement {
+    div()
+        .id("journal-scroll")
+        .max_h(px(340.))
+        .overflow_y_scroll()
+        .p(px(8.))
+        .rounded(px(8.))
+        .bg(rgb(0x17161a))
+        .when(entries.is_empty(), |element| {
+            element.child(
+                div()
+                    .p(px(8.))
+                    .text_size(px(12.))
+                    .text_color(rgb(colors::TEXT_SECONDARY))
+                    .child(empty),
+            )
+        })
+        .children(entries.iter().rev().map(journal_entry))
+        .into_any_element()
+}
+
+fn journal_entry(entry: &LogEntry) -> AnyElement {
+    let color = level_color(entry.level);
+    let message_color = if entry.level == LogLevel::Debug {
+        colors::TEXT_SECONDARY
+    } else {
+        colors::TEXT_PRIMARY
+    };
+
+    div()
+        .relative()
+        .w_full()
+        .mb(px(6.))
+        .rounded(px(7.))
+        .bg(rgba(0xffffff08))
+        .overflow_hidden()
+        .child(
+            div()
+                .absolute()
+                .left_0()
+                .top_0()
+                .bottom_0()
+                .w(px(3.))
+                .bg(rgb(color)),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .py(px(7.))
+                .pl(px(11.))
+                .pr(px(8.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(7.))
+                        .when(entry.level != LogLevel::Default, |row| {
+                            row.child(
+                                div()
+                                    .px(px(5.))
+                                    .py(px(1.))
+                                    .rounded(px(3.))
+                                    .bg(rgba(colors::with_alpha(color, 0x26)))
+                                    .text_size(px(8.5))
+                                    .line_height(px(11.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(color))
+                                    .child(entry.level.label()),
+                            )
+                        })
+                        .when(!entry.timestamp.is_empty(), |row| {
+                            row.child(
+                                div()
+                                    .font_family("monospace")
+                                    .text_size(px(10.))
+                                    .line_height(px(12.))
+                                    .text_color(rgb(colors::TEXT_SECONDARY))
+                                    .child(entry.timestamp.clone()),
+                            )
+                        }),
+                )
+                .when(!entry.message.is_empty(), |block| {
+                    block.child(
+                        div()
+                            .w_full()
+                            .font_family("monospace")
+                            .text_size(px(11.5))
+                            .line_height(px(16.))
+                            .text_color(rgb(message_color))
+                            .child(entry.message.clone()),
+                    )
+                }),
+        )
+        .into_any_element()
+}
+
+fn level_color(level: LogLevel) -> u32 {
+    match level {
+        LogLevel::Debug => 0x9a949e,
+        LogLevel::Info => 0x34c759,
+        LogLevel::Warn => 0xff9500,
+        LogLevel::Error => 0xff3b30,
+        LogLevel::Fatal => 0xb56bff,
+        LogLevel::Default => colors::accent(),
+    }
 }

@@ -78,16 +78,17 @@ pub fn render(app: &mut FlareVpnApp, cx: &mut Context<FlareVpnApp>) -> AnyElemen
     if custom_dns_visible {
         dns_rows.push(ui::divider());
         dns_rows.push(custom_dns_row(app));
+    } else if app.settings.remote_dns != "auto" {
+        dns_rows.push(ui::divider());
+        dns_rows.push(ui::dropdown_row(
+            app,
+            t.adv_tab.encryption,
+            None,
+            SettingsMenuId::RemoteDnsType,
+            cx,
+        ));
     }
 
-    dns_rows.push(ui::divider());
-    dns_rows.push(ui::toggle_row(
-        app,
-        t.adv_tab.use_doh,
-        None,
-        "remote_dns_doh",
-        cx,
-    ));
     dns_rows.push(ui::divider());
     dns_rows.push(ui::toggle_row(
         app,
@@ -96,6 +97,42 @@ pub fn render(app: &mut FlareVpnApp, cx: &mut Context<FlareVpnApp>) -> AnyElemen
         "remote_dns_strictly_tun",
         cx,
     ));
+
+    let race_open = app.settings.parallel_dns_enabled;
+    let race_toggle = ui::toggle_row(app, t.adv_tab.dns_race, None, "parallel_dns_enabled", cx);
+    let mut race_extra = vec![
+        ui::divider(),
+        ui::dropdown_row(
+            app,
+            t.adv_tab.secondary_dns,
+            None,
+            SettingsMenuId::SecondaryRemoteDns,
+            cx,
+        ),
+    ];
+    if app.settings.secondary_remote_dns == "custom" {
+        race_extra.push(ui::divider());
+        race_extra.push(secondary_dns_row(app));
+    } else {
+        race_extra.push(ui::divider());
+        race_extra.push(ui::dropdown_row(
+            app,
+            t.adv_tab.encryption,
+            None,
+            SettingsMenuId::SecondaryRemoteDnsType,
+            cx,
+        ));
+    }
+    let race_rows = vec![
+        race_toggle,
+        ui::collapsible(
+            "adv-dns-race",
+            app.expand_gen("adv-dns-race"),
+            app.expand_animating("adv-dns-race"),
+            race_open,
+            race_extra,
+        ),
+    ];
 
     let stack_desc = match app.settings.network_stack.as_str() {
         "system" => t.adv_tab.stack_desc_system,
@@ -156,6 +193,22 @@ pub fn render(app: &mut FlareVpnApp, cx: &mut Context<FlareVpnApp>) -> AnyElemen
             ),
             ui::section(t.adv_tab.remote_dns_title, dns_rows, None),
             ui::section(
+                t.adv_tab.dns_race_title,
+                race_rows,
+                Some(t.adv_tab.dns_race_desc),
+            ),
+            ui::section(
+                t.adv_tab.dns_cache_title,
+                vec![ui::toggle_row(
+                    app,
+                    t.adv_tab.optimistic_cache,
+                    None,
+                    "dns_optimistic",
+                    cx,
+                )],
+                Some(t.adv_tab.optimistic_cache_desc),
+            ),
+            ui::section(
                 t.adv_tab.fake_ip_title,
                 vec![ui::toggle_row(
                     app,
@@ -211,7 +264,7 @@ fn spoof_domain_row(app: &FlareVpnApp) -> AnyElement {
 fn custom_dns_row(app: &FlareVpnApp) -> AnyElement {
     let t = app.strings();
     let address = app.settings.custom_remote_dns.clone();
-    let parsed = dns::parse_custom_dns_address(&address, app.settings.remote_dns_doh);
+    let parsed = dns::parse_custom_dns_address(&address, true);
 
     let badge = if address.trim().is_empty() {
         None
@@ -222,6 +275,45 @@ fn custom_dns_row(app: &FlareVpnApp) -> AnyElement {
         })
     };
 
+    dns_input_row(
+        app,
+        t.adv_tab.custom_dns_label,
+        Some(t.adv_tab.custom_dns_hint),
+        "custom_remote_dns",
+        badge,
+    )
+}
+
+fn secondary_dns_row(app: &FlareVpnApp) -> AnyElement {
+    let t = app.strings();
+    let address = app.settings.secondary_custom_remote_dns.clone();
+    let parsed = dns::parse_custom_dns_address(&address, true);
+
+    let badge = if address.trim().is_empty() {
+        None
+    } else {
+        Some(match parsed.server_port {
+            Some(port) => format!("{}: {}:{port}", parsed.type_label(), parsed.server),
+            None => format!("{}: {}", parsed.type_label(), parsed.server),
+        })
+    };
+
+    dns_input_row(
+        app,
+        t.adv_tab.custom_dns_label,
+        Some(t.adv_tab.custom_dns_hint),
+        "secondary_custom_remote_dns",
+        badge,
+    )
+}
+
+fn dns_input_row(
+    app: &FlareVpnApp,
+    label: &'static str,
+    hint: Option<&'static str>,
+    key: &'static str,
+    badge: Option<String>,
+) -> AnyElement {
     let mut header = div()
         .flex()
         .flex_wrap()
@@ -233,7 +325,7 @@ fn custom_dns_row(app: &FlareVpnApp) -> AnyElement {
                 .text_size(px(13.5))
                 .line_height(px(17.0))
                 .text_color(rgb(colors::TEXT_PRIMARY))
-                .child(t.adv_tab.custom_dns_label),
+                .child(label),
         );
 
     if let Some(badge) = badge {
@@ -253,10 +345,10 @@ fn custom_dns_row(app: &FlareVpnApp) -> AnyElement {
         );
     }
 
-    let state = app.input("custom_remote_dns");
+    let state = app.input(key);
     let focused = app.input_focused(state);
 
-    div()
+    let mut row = div()
         .flex()
         .flex_col()
         .gap(px(8.0))
@@ -270,9 +362,11 @@ fn custom_dns_row(app: &FlareVpnApp) -> AnyElement {
                 .gap(px(12.0))
                 .child(header),
         )
-        .child(ui::input_frame("custom_remote_dns", state, focused, 320.0))
-        .child(ui::hint(t.adv_tab.custom_dns_hint))
-        .into_any_element()
+        .child(ui::input_frame(key, state, focused, 320.0));
+    if let Some(hint) = hint {
+        row = row.child(ui::hint(hint));
+    }
+    row.into_any_element()
 }
 
 fn mtu_row(app: &mut FlareVpnApp, cx: &mut Context<FlareVpnApp>) -> AnyElement {

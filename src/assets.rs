@@ -30,6 +30,7 @@ const ASSETS: &[(&str, &[u8])] = &[
     asset!("icons/ping-bad.svg"),
     asset!("icons/routing.svg"),
     asset!("icons/subscriptions.svg"),
+    asset!("icons/trash.svg"),
     asset!("icons/zap.svg"),
     asset!("obsidian/capsule-compact.svg"),
     asset!("obsidian/capsule-lit-compact.svg"),

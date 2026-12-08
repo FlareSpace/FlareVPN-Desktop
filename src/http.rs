@@ -348,7 +348,9 @@ mod tests {
             let (mut stream, _) = listener.accept().unwrap();
             read_request(&mut stream);
             stream
-                .write_all(b"HTTP/1.1 302 Found\r\nlocation: /final\r\ncontent-length: 0\r\n\r\n")
+                .write_all(
+                    b"HTTP/1.1 302 Found\r\nlocation: /final\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                )
                 .unwrap();
             drop(stream);
 

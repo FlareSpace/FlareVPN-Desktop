@@ -67,9 +67,14 @@ pub struct AppSettings {
     pub tls_fingerprint: String,
 
     pub remote_dns: String,
+    pub remote_dns_type: String,
     pub custom_remote_dns: String,
-    pub remote_dns_doh: bool,
     pub remote_dns_strictly_tun: bool,
+    pub dns_optimistic: bool,
+    pub parallel_dns_enabled: bool,
+    pub secondary_remote_dns: String,
+    pub secondary_remote_dns_type: String,
+    pub secondary_custom_remote_dns: String,
     pub fake_ip_enabled: bool,
 
     pub split_tunneling_enabled: bool,
@@ -86,6 +91,11 @@ pub struct AppSettings {
     pub mtu_auto: bool,
     pub mtu_value: i64,
     pub network_stack: String,
+
+    /// Sing-box core journal capture.
+    pub core_log_enabled: bool,
+    /// Minimum level written by the sing-box core.
+    pub core_log_level: String,
 
     pub ping_type: PingType,
     pub ping_test_url: String,
@@ -156,9 +166,14 @@ impl Default for AppSettings {
             tls_fingerprint: "auto".to_string(),
 
             remote_dns: "auto".to_string(),
+            remote_dns_type: "doh".to_string(),
             custom_remote_dns: String::new(),
-            remote_dns_doh: true,
             remote_dns_strictly_tun: false,
+            dns_optimistic: true,
+            parallel_dns_enabled: false,
+            secondary_remote_dns: "google".to_string(),
+            secondary_remote_dns_type: "doh".to_string(),
+            secondary_custom_remote_dns: String::new(),
             fake_ip_enabled: false,
 
             split_tunneling_enabled: false,
@@ -173,6 +188,9 @@ impl Default for AppSettings {
             mtu_auto: true,
             mtu_value: 1500,
             network_stack: "mixed".to_string(),
+
+            core_log_enabled: false,
+            core_log_level: "warn".to_string(),
 
             ping_type: PingType::Proxy,
             ping_test_url: "https://www.google.com/generate_204".to_string(),
@@ -244,6 +262,12 @@ impl AppSettings {
             self.network_stack = "mixed".to_string();
         }
         if !matches!(
+            self.core_log_level.as_str(),
+            "debug" | "info" | "warn" | "error" | "fatal"
+        ) {
+            self.core_log_level = "warn".to_string();
+        }
+        if !matches!(
             self.split_tunneling_apps_mode.as_str(),
             "whitelist" | "blacklist"
         ) {
@@ -268,6 +292,23 @@ impl AppSettings {
         ) {
             self.remote_dns = "auto".to_string();
         }
+        if !matches!(self.remote_dns_type.as_str(), "doh" | "dot" | "doq") {
+            self.remote_dns_type = "doh".to_string();
+        }
+        if !matches!(
+            self.secondary_remote_dns.as_str(),
+            "cloudflare" | "google" | "adguard" | "quad9" | "custom"
+        ) {
+            self.secondary_remote_dns = "google".to_string();
+        }
+        if !matches!(
+            self.secondary_remote_dns_type.as_str(),
+            "doh" | "dot" | "doq"
+        ) {
+            self.secondary_remote_dns_type = "doh".to_string();
+        }
+        self.secondary_custom_remote_dns = self.secondary_custom_remote_dns.trim().to_string();
+        self.custom_remote_dns = self.custom_remote_dns.trim().to_string();
         if !matches!(
             self.tls_fingerprint.as_str(),
             "auto"
@@ -485,7 +526,11 @@ mod tests {
             fragmentation_fallback: "garbage".to_string(),
             mux_protocol: "http1".to_string(),
             network_stack: "tcp".to_string(),
+            core_log_level: "verbose".to_string(),
             remote_dns: "example.com".to_string(),
+            remote_dns_type: "doh3".to_string(),
+            secondary_remote_dns: "example.com".to_string(),
+            secondary_remote_dns_type: "dot3".to_string(),
             tls_fingerprint: "opera".to_string(),
             fragmentation_timeout: 1,
             mux_concurrency: 500,
@@ -506,7 +551,11 @@ mod tests {
         assert_eq!(settings.fragmentation_fallback, "enabled");
         assert_eq!(settings.mux_protocol, "h2mux");
         assert_eq!(settings.network_stack, "mixed");
+        assert_eq!(settings.core_log_level, "warn");
         assert_eq!(settings.remote_dns, "auto");
+        assert_eq!(settings.remote_dns_type, "doh");
+        assert_eq!(settings.secondary_remote_dns, "google");
+        assert_eq!(settings.secondary_remote_dns_type, "doh");
         assert_eq!(settings.tls_fingerprint, "auto");
         assert_eq!(settings.fragmentation_timeout, 10);
         assert_eq!(settings.mux_concurrency, 128);

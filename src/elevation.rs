@@ -30,7 +30,8 @@ mod linux {
             .as_ref()
             .and_then(|path| std::fs::read_to_string(path).ok())
             .is_some_and(|value| value.trim() == marker_value(binary).trim());
-        let authorized = resolved_authorized().unwrap_or_else(|| marked || resolved_rule_installed());
+        let authorized =
+            resolved_authorized().unwrap_or_else(|| marked || resolved_rule_installed());
         if authorized && has_capabilities(binary) {
             return Ok(());
         }
@@ -156,9 +157,14 @@ mod linux {
             };
             let capabilities = String::from_utf8_lossy(&output.stdout);
             return output.status.success()
-                && ["cap_net_admin", "cap_net_raw", "cap_sys_ptrace", "cap_dac_read_search"]
-                    .iter()
-                    .all(|capability| capabilities.contains(capability));
+                && [
+                    "cap_net_admin",
+                    "cap_net_raw",
+                    "cap_sys_ptrace",
+                    "cap_dac_read_search",
+                ]
+                .iter()
+                .all(|capability| capabilities.contains(capability));
         }
         false
     }

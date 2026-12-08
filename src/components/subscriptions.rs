@@ -770,16 +770,8 @@ fn profile_row(
                 }
                 let viewport = window.viewport_size();
                 let origin = gpui::point(
-                    event
-                        .position
-                        .x
-                        .min(viewport.width - px(193.))
-                        .max(px(8.)),
-                    event
-                        .position
-                        .y
-                        .min(viewport.height - px(120.))
-                        .max(px(8.)),
+                    event.position.x.min(viewport.width - px(193.)).max(px(8.)),
+                    event.position.y.min(viewport.height - px(120.)).max(px(8.)),
                 );
                 app.open_profile_menu(&chain_id, origin, cx);
             }),

@@ -31,14 +31,14 @@ The installer detects the distribution, downloads the matching release and insta
 
 | Platform | Package |
 | --- | --- |
-| Debian / Ubuntu | `flarevpn_2.0.1_amd64.deb` |
-| Fedora / RHEL / openSUSE | `flarevpn-2.0.1-1.x86_64.rpm` |
-| Arch Linux | `flarevpn-2.0.1-1-x86_64.pkg.tar.zst` |
-| Any Linux | `FlareVPN-2.0.1-x86_64.AppImage` |
-| Windows installer | `FlareVPN-2.0.1-windows-x64-setup.exe` |
-| Windows portable | `FlareVPN-2.0.1-windows-x64.zip` |
+| Debian / Ubuntu | `flarevpn_2.0.2_amd64.deb` |
+| Fedora / RHEL / openSUSE | `flarevpn-2.0.2-1.x86_64.rpm` |
+| Arch Linux | `flarevpn-2.0.2-1-x86_64.pkg.tar.zst` |
+| Any Linux | `FlareVPN-2.0.2-x86_64.AppImage` |
+| Windows installer | `FlareVPN-2.0.2-windows-x64-setup.exe` |
+| Windows portable | `FlareVPN-2.0.2-windows-x64.zip` |
 
-Download them from the [Releases](https://github.com/FlareSpace/FlareVPN-Desktop/releases) page. For the AppImage run `chmod +x FlareVPN-2.0.1-x86_64.AppImage` once after downloading. The Linux packages and the installer configure the tunnel privileges, so TUN mode starts without a password prompt.
+Download them from the [Releases](https://github.com/FlareSpace/FlareVPN-Desktop/releases) page. For the AppImage run `chmod +x FlareVPN-2.0.2-x86_64.AppImage` once after downloading. The Linux packages and the installer configure the tunnel privileges, so TUN mode starts without a password prompt.
 
 Each release also ships versionless aliases (`FlareVPN-linux-x64.deb`, `FlareVPN-windows-x64-setup.exe`, and so on), so links to `releases/latest/download/` keep working across versions.
 
@@ -50,7 +50,7 @@ Install in one PowerShell command:
 irm https://github.com/FlareSpace/FlareVPN-Desktop/releases/latest/download/install.ps1 | iex
 ```
 
-The script resolves the latest release, downloads the installer and runs it silently. Alternatively, run `FlareVPN-2.0.1-windows-x64-setup.exe`, or extract `FlareVPN-2.0.1-windows-x64.zip` and run `flarevpn-obsidian.exe`. The archive already contains the matching sing-box core. TUN mode asks for administrator rights through the standard Windows UAC prompt.
+The script resolves the latest release, downloads the installer and runs it silently. Alternatively, run `FlareVPN-2.0.2-windows-x64-setup.exe`, or extract `FlareVPN-2.0.2-windows-x64.zip` and run `flarevpn-obsidian.exe`. The archive already contains the matching sing-box core. TUN mode asks for administrator rights through the standard Windows UAC prompt.
 
 ## Build
 

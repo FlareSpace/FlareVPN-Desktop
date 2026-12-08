@@ -76,13 +76,18 @@ fn accent_row(
                 .justify_center()
                 .size(px(34.0))
                 .flex_none()
-                .rounded_full()
                 .overflow_hidden()
+                .when(custom, |swatch| {
+                    swatch
+                        .rounded(px(10.0))
+                        .border_2()
+                        .border_color(rgb(0xffffff))
+                })
+                .when(!custom, |swatch| swatch.rounded_full())
                 .bg(gradient(135.0, 0xf2efebff, 0x17161bff))
-                .border_2()
-                .border_color(rgb(if custom { accent } else { 0xffffff26 }))
                 .cursor(CursorStyle::PointingHand)
-                .on_click(cx.listener(|app, _, _, cx| app.select_custom_accent(cx)))
+                .hover(|style| style.opacity(0.85))
+                .on_click(cx.listener(|app, _, window, cx| app.select_custom_accent(window, cx)))
                 .child(
                     svg()
                         .path("obsidian/edit.svg")
@@ -104,12 +109,16 @@ fn accent_row(
                         .justify_center()
                         .size(px(34.0))
                         .flex_none()
-                        .rounded_full()
+                        .when(selected, |swatch| {
+                            swatch
+                                .rounded(px(10.0))
+                                .border_2()
+                                .border_color(rgb(0xffffff))
+                        })
+                        .when(!selected, |swatch| swatch.rounded_full())
                         .bg(rgb(color))
-                        .border_2()
-                        .border_color(rgb(if selected { 0xffffff } else { 0xffffff1a }))
                         .cursor(CursorStyle::PointingHand)
-                        .hover(|style| style.border_color(rgba(0xffffff66)))
+                        .hover(|style| style.opacity(0.85))
                         .on_click(cx.listener(move |app, _, _, cx| {
                             app.select_accent_preset(color, cx);
                         }))
@@ -124,24 +133,59 @@ fn accent_row(
                 }),
         );
 
-    let hex = div()
-        .flex()
-        .items_center()
-        .gap(px(7.0))
-        .px(px(9.0))
-        .py(px(5.0))
-        .rounded(px(7.0))
-        .bg(rgba(0xffffff0a))
-        .border_1()
-        .border_color(rgba(0xffffff14))
-        .child(div().size(px(9.0)).rounded_full().bg(rgb(accent)))
-        .child(
-            div()
-                .text_size(px(11.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(colors::TEXT_SECONDARY))
-                .child(format!("#{:06X}", accent)),
-        );
+    let hex = if custom {
+        let state = app.input("accent_hex").clone();
+        let focused = app.input_focused(&state);
+        div()
+            .id("accent-hex")
+            .debug_selector(|| "accent-hex".into())
+            .flex()
+            .items_center()
+            .gap(px(7.0))
+            .h(px(34.0))
+            .pl(px(9.0))
+            .pr(px(8.0))
+            .rounded(px(8.0))
+            .bg(rgb(colors::BG_PRIMARY))
+            .border_1()
+            .border_color(if focused {
+                rgb(accent).into()
+            } else {
+                rgba(0xffffff14)
+            })
+            .when(!focused, |element| {
+                element.hover(|style| style.border_color(rgba(0xffffff40)))
+            })
+            .child(
+                div()
+                    .flex_none()
+                    .size(px(9.0))
+                    .rounded_full()
+                    .bg(rgb(accent)),
+            )
+            .child(div().w(px(74.0)).child(state))
+            .into_any_element()
+    } else {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(7.0))
+            .px(px(9.0))
+            .py(px(5.0))
+            .rounded(px(7.0))
+            .bg(rgba(0xffffff0a))
+            .border_1()
+            .border_color(rgba(0xffffff14))
+            .child(div().size(px(9.0)).rounded_full().bg(rgb(accent)))
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(colors::TEXT_SECONDARY))
+                    .child(format!("#{:06X}", accent)),
+            )
+            .into_any_element()
+    };
 
     let control = div()
         .flex()

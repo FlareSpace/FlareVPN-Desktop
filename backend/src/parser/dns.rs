@@ -197,3 +197,50 @@ pub fn migrate_dns_server(server: &Value) -> Option<Value> {
         _ => None,
     }
 }
+
+/// Encryption methods a built-in provider actually serves.
+pub fn supported_encryption(provider: &str) -> &'static [&'static str] {
+    match provider {
+        "cloudflare" | "google" => &["doh", "dot"],
+        "adguard" | "quad9" => &["doh", "dot", "doq"],
+        _ => &["doh"],
+    }
+}
+
+pub fn encryption_label(encryption: &str) -> &'static str {
+    match encryption {
+        "dot" => "DoT",
+        "doq" => "DoQ",
+        _ => "DoH",
+    }
+}
+
+/// Fallback to the provider's default encryption when the stored one is not
+/// served by that provider.
+pub fn normalize_encryption<'a>(provider: &str, encryption: &'a str) -> &'a str {
+    if supported_encryption(provider).contains(&encryption) {
+        encryption
+    } else {
+        "doh"
+    }
+}
+
+/// Address of a built-in provider for the selected encryption. An empty string
+/// means the address comes from the profile itself (`auto`).
+pub fn provider_address(provider: &str, encryption: &str, custom: &str) -> String {
+    let encryption = normalize_encryption(provider, encryption);
+    match (provider, encryption) {
+        ("cloudflare", "dot") => "tls://1.1.1.1".to_string(),
+        ("cloudflare", _) => "https://1.1.1.1/dns-query".to_string(),
+        ("adguard", "dot") => "tls://94.140.14.14".to_string(),
+        ("adguard", "doq") => "quic://dns.adguard-dns.com".to_string(),
+        ("adguard", _) => "https://94.140.14.14/dns-query".to_string(),
+        ("google", "dot") => "tls://dns.google".to_string(),
+        ("google", _) => "https://dns.google/dns-query".to_string(),
+        ("quad9", "dot") => "tls://dns.quad9.net".to_string(),
+        ("quad9", "doq") => "quic://dns.quad9.net".to_string(),
+        ("quad9", _) => "https://dns.quad9.net/dns-query".to_string(),
+        ("custom", _) => custom.trim().to_string(),
+        _ => String::new(),
+    }
+}

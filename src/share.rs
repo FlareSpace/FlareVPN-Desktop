@@ -180,8 +180,10 @@ impl Endpoint {
             &outbound["obfs"]["password"],
             &outbound["settings"]["obfs"]["password"],
         ]);
-        endpoint.congestion_control =
-            first_string(&[&outbound["congestion_control"], &outbound["congestion-control"]]);
+        endpoint.congestion_control = first_string(&[
+            &outbound["congestion_control"],
+            &outbound["congestion-control"],
+        ]);
         endpoint.udp_relay_mode =
             first_string(&[&outbound["udp_relay_mode"], &outbound["udp-relay-mode"]]);
         endpoint.address = joined_strings(&outbound["address"]);
@@ -229,13 +231,9 @@ impl Endpoint {
                 ))
             }
             "ss" | "shadowsocks" => {
-                let credentials = general_purpose::STANDARD
-                    .encode(format!("{}:{}", self.method, self.password));
-                Some(format!(
-                    "ss://{credentials}@{}#{}",
-                    self.authority()?,
-                    name
-                ))
+                let credentials =
+                    general_purpose::STANDARD.encode(format!("{}:{}", self.method, self.password));
+                Some(format!("ss://{credentials}@{}#{}", self.authority()?, name))
             }
             "hysteria2" | "hy2" => {
                 let mut params = self.tls_params();
@@ -271,7 +269,10 @@ impl Endpoint {
             "tuic" => {
                 let mut params = self.tls_params();
                 if !self.congestion_control.is_empty() {
-                    params.push(("congestion_control".to_owned(), self.congestion_control.clone()));
+                    params.push((
+                        "congestion_control".to_owned(),
+                        self.congestion_control.clone(),
+                    ));
                 }
                 if !self.udp_relay_mode.is_empty() {
                     params.push(("udp_relay_mode".to_owned(), self.udp_relay_mode.clone()));
@@ -439,19 +440,19 @@ fn read_tls(outbound: &Value, endpoint: &mut Endpoint) {
     let tls = &outbound["tls"];
     let stream = &outbound["streamSettings"];
     let stream_security = stream["security"].as_str().unwrap_or_default();
-    let enabled = tls["enabled"].as_bool().unwrap_or(false)
-        || matches!(stream_security, "tls" | "reality");
+    let enabled =
+        tls["enabled"].as_bool().unwrap_or(false) || matches!(stream_security, "tls" | "reality");
     if enabled {
-        let reality = stream_security == "reality"
-            || tls["reality"]["enabled"].as_bool().unwrap_or(false);
+        let reality =
+            stream_security == "reality" || tls["reality"]["enabled"].as_bool().unwrap_or(false);
         endpoint.security = if reality { "reality" } else { "tls" }.to_owned();
         endpoint.sni = first_string(&[
             &tls["server_name"],
             &stream["tlsSettings"]["serverName"],
             &stream["realitySettings"]["serverName"],
         ]);
-        endpoint.insecure = truthy(&tls["insecure"])
-            || truthy(&stream["tlsSettings"]["allowInsecure"]);
+        endpoint.insecure =
+            truthy(&tls["insecure"]) || truthy(&stream["tlsSettings"]["allowInsecure"]);
         endpoint.alpn = first_strings(&[
             &tls["alpn"],
             &stream["tlsSettings"]["alpn"],
@@ -559,7 +560,8 @@ fn truthy(value: &Value) -> bool {
     })
 }
 
-fn header_host(headers: &Value) -> String {    headers
+fn header_host(headers: &Value) -> String {
+    headers
         .as_object()
         .and_then(|object| {
             object
@@ -695,11 +697,7 @@ mod tests {
 
         assert!(link.starts_with("ss://"));
         assert!(link.contains("@1.2.3.4:8388"));
-        let credentials = link
-            .trim_start_matches("ss://")
-            .split('@')
-            .next()
-            .unwrap();
+        let credentials = link.trim_start_matches("ss://").split('@').next().unwrap();
         let decoded = general_purpose::STANDARD.decode(credentials).unwrap();
         assert_eq!(decoded, b"aes-256-gcm:secret");
     }
@@ -740,7 +738,8 @@ mod tests {
 
     #[test]
     fn renders_qr_code_as_svg_image() {
-        let image = qr_image("vless://11111111-1111-1111-1111-111111111111@example.com:443").unwrap();
+        let image =
+            qr_image("vless://11111111-1111-1111-1111-111111111111@example.com:443").unwrap();
         let rendered = image
             .clone()
             .to_image_data(gpui::SvgRenderer::new(Arc::new(())))

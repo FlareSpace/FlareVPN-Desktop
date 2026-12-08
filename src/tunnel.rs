@@ -12,6 +12,7 @@ use futures::channel::mpsc::{unbounded, UnboundedReceiver, UnboundedSender};
 use serde_json::{json, Value};
 
 use crate::app::TunnelMode;
+use crate::journal::CoreLog;
 use crate::model::Profile;
 use crate::parser::{converter, dns, inbound, outbound, uri};
 use crate::settings::AppSettings;
@@ -20,6 +21,7 @@ use crate::traffic::TrafficApi;
 const VERSION: &str = "1.14.8";
 const PROXY_PORT: u16 = 2080;
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
+const STARTUP_GRACE: Duration = Duration::from_millis(800);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub enum Event {
@@ -38,8 +40,9 @@ impl Tunnel {
         chain: Vec<Profile>,
         mode: TunnelMode,
         settings: AppSettings,
+        log: CoreLog,
     ) -> Result<(Self, UnboundedReceiver<Event>)> {
-        Self::start_process(profile, chain, mode, settings, None)
+        Self::start_process(profile, chain, mode, settings, Some(log), None)
     }
 
     pub fn start_probe(
@@ -47,8 +50,14 @@ impl Tunnel {
         settings: AppSettings,
     ) -> Result<(Self, UnboundedReceiver<Event>, u16)> {
         let port = TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port();
-        let (tunnel, events) =
-            Self::start_process(profile, Vec::new(), TunnelMode::Proxy, settings, Some(port))?;
+        let (tunnel, events) = Self::start_process(
+            profile,
+            Vec::new(),
+            TunnelMode::Proxy,
+            settings,
+            None,
+            Some(port),
+        )?;
         Ok((tunnel, events, port))
     }
 
@@ -57,11 +66,19 @@ impl Tunnel {
         chain: Vec<Profile>,
         mode: TunnelMode,
         settings: AppSettings,
+        log: Option<CoreLog>,
         probe_port: Option<u16>,
     ) -> Result<(Self, UnboundedReceiver<Event>)> {
         Self::start_worker(move |cancelled, events| {
             run(
-                &profile, &chain, mode, &settings, probe_port, cancelled, events,
+                &profile,
+                &chain,
+                mode,
+                &settings,
+                log.as_ref(),
+                probe_port,
+                cancelled,
+                events,
             )
         })
     }
@@ -169,7 +186,7 @@ fn configuration(
     mode: TunnelMode,
     settings: &AppSettings,
 ) -> Result<Value> {
-    let mut config = profile_config(profile, settings.remote_dns_doh)?;
+    let mut config = profile_config(profile, settings.remote_dns_type == "doh")?;
     dns::fix_dns_remote_detour(config.as_object_mut().context("Invalid sing-box profile")?);
     let mut listeners = Vec::new();
     if mode != TunnelMode::Proxy {
@@ -188,7 +205,11 @@ fn configuration(
         }));
     }
     config["inbounds"] = json!(listeners);
-    config["log"] = json!({"level": "info"});
+    config["log"] = if settings.core_log_enabled {
+        json!({"level": settings.core_log_level})
+    } else {
+        json!({"disabled": true})
+    };
 
     let local_resolver = "flare-local";
     if config["dns"].is_null() {
@@ -222,7 +243,8 @@ fn configuration(
     }
     let primary = chain_exit.as_deref().unwrap_or(&primary);
     apply_advanced_outbound_settings(&mut config, settings);
-    apply_advanced_dns_settings(&mut config["dns"], settings, primary, local_resolver)?;
+    apply_advanced_dns_settings(&mut config, settings, primary, local_resolver)?;
+    apply_cache_file(&mut config, settings);
     if config["route"].is_null() {
         config["route"] = json!({});
     }
@@ -258,6 +280,7 @@ fn configuration(
             [
                 json!({"action": "sniff"}),
                 json!({"protocol": "dns", "action": "hijack-dns"}),
+                json!({"port": 53, "action": "hijack-dns"}),
             ],
         );
     }
@@ -516,7 +539,7 @@ fn append_proxy_chain(
         .context("Invalid outbounds")?;
     let mut previous = entry.to_owned();
     for (index, profile) in chain.iter().enumerate() {
-        let hop_config = profile_config(profile, settings.remote_dns_doh)
+        let hop_config = profile_config(profile, settings.remote_dns_type == "doh")
             .with_context(|| format!("Invalid chain profile: {}", profile.name))?;
         let hop_outbounds = hop_config["outbounds"]
             .as_array()
@@ -649,80 +672,185 @@ fn apply_advanced_outbound_settings(config: &mut Value, settings: &AppSettings) 
 }
 
 fn apply_advanced_dns_settings(
-    dns: &mut Value,
+    config: &mut Value,
     settings: &AppSettings,
     primary: &str,
     local_resolver: &str,
 ) -> Result<()> {
-    let remote_tag = "dns-remote";
-    let servers = dns["servers"]
-        .as_array_mut()
-        .context("Invalid DNS servers")?;
-    let remote = servers
-        .iter()
-        .position(|server| server["tag"] == remote_tag);
-    if remote.is_some()
-        || settings.remote_dns != "auto"
-        || !settings.remote_dns_doh
-        || settings.remote_dns_strictly_tun
-    {
-        let doh = settings.remote_dns_doh;
-        let address = match (settings.remote_dns.as_str(), doh) {
-            ("custom", _) => &settings.custom_remote_dns,
-            ("adguard", _) => "94.140.14.14",
-            ("google", true) => "https://dns.google/dns-query",
-            ("google", false) => "tls://dns.google",
-            ("quad9", true) => "https://dns.quad9.net/dns-query",
-            ("quad9", false) => "9.9.9.9",
-            _ => "1.1.1.1",
-        };
-        let parsed = crate::dns::parse_custom_dns_address(address, doh);
-        let mut server = json!({"type": parsed.kind, "tag": remote_tag, "server": parsed.server});
-        if parsed.server.parse::<IpAddr>().is_err() {
-            server["domain_resolver"] = json!(local_resolver);
-        }
-        if let Some(port) = parsed.server_port {
-            server["server_port"] = json!(port);
-        }
-        if let Some(path) = parsed.path {
-            server["path"] = json!(path);
-        }
-        if primary != "direct" {
-            server["detour"] = json!(primary);
-        }
-        if let Some(index) = remote {
-            servers[index] = server;
-        } else {
-            servers.push(server);
-            if dns["final"].is_null() {
-                dns["final"] = json!(remote_tag);
-            }
-        }
-        if settings.remote_dns_strictly_tun {
-            dns["final"] = json!(remote_tag);
-        }
+    if config["dns"].is_null() {
+        config["dns"] = json!({});
     }
+    let dns = config["dns"]
+        .as_object_mut()
+        .context("Invalid DNS configuration")?;
+    dns.remove("independent_cache");
+    if settings.dns_optimistic {
+        dns.remove("disable_cache");
+        dns.remove("disable_expire");
+        dns.insert("optimistic".into(), json!(true));
+    } else {
+        dns.remove("optimistic");
+    }
+    dns.entry("timeout").or_insert_with(|| json!("4s"));
+    dns.entry("strategy")
+        .or_insert_with(|| json!("prefer_ipv4"));
+    dns.entry("servers").or_insert_with(|| json!([]));
 
-    if settings.fake_ip_enabled {
-        let tag = "dns-fakeip";
+    let remote_tag = "dns-remote";
+    let secondary_tag = "dns-remote-secondary";
+    let has_remote;
+    let mut has_secondary = false;
+
+    {
         let servers = dns["servers"]
             .as_array_mut()
             .context("Invalid DNS servers")?;
-        if !servers.iter().any(|server| server["tag"] == tag) {
-            servers.push(json!({
-                "type": "fakeip", "tag": tag, "inet4_range": "198.18.0.0/15", "inet6_range": "fc00::/18"
-            }));
+        let primary_address = if settings.remote_dns == "auto" {
+            auto_dns_address(servers, remote_tag)
+        } else {
+            dns::provider_address(
+                &settings.remote_dns,
+                &settings.remote_dns_type,
+                &settings.custom_remote_dns,
+            )
+        };
+        if primary_address.is_empty() {
+            has_remote = servers.iter().any(|server| server["tag"] == remote_tag);
+        } else {
+            let server = build_dns_server(remote_tag, &primary_address, primary, local_resolver);
+            upsert_dns_server(servers, server);
+            has_remote = true;
         }
-        dns["reverse_mapping"] = json!(true);
-        if dns["rules"].is_null() {
-            dns["rules"] = json!([]);
-        }
-        let rules = dns["rules"].as_array_mut().context("Invalid DNS rules")?;
-        if !rules.iter().any(|rule| rule["server"] == tag) {
-            rules.push(json!({"query_type": ["A", "AAAA"], "action": "route", "server": tag}));
+
+        let secondary_address = if settings.parallel_dns_enabled {
+            dns::provider_address(
+                &settings.secondary_remote_dns,
+                &settings.secondary_remote_dns_type,
+                &settings.secondary_custom_remote_dns,
+            )
+        } else {
+            String::new()
+        };
+        if secondary_address.is_empty() {
+            servers.retain(|server| server["tag"] != secondary_tag);
+        } else {
+            let server =
+                build_dns_server(secondary_tag, &secondary_address, primary, local_resolver);
+            upsert_dns_server(servers, server);
+            has_secondary = true;
         }
     }
+
+    if has_remote && dns.get("final").map_or(true, Value::is_null) {
+        dns.insert("final".into(), json!(remote_tag));
+    }
+    if settings.remote_dns_strictly_tun && has_remote {
+        dns.insert("final".into(), json!(remote_tag));
+    }
+
+    if settings.fake_ip_enabled {
+        let servers = dns["servers"]
+            .as_array_mut()
+            .context("Invalid DNS servers")?;
+        if !servers.iter().any(|server| server["tag"] == "dns-fakeip") {
+            servers.push(json!({
+                "type": "fakeip", "tag": "dns-fakeip", "inet4_range": "198.18.0.0/15", "inet6_range": "fc00::/18"
+            }));
+        }
+        dns.insert("reverse_mapping".into(), json!(true));
+    }
+
+    dns.entry("rules").or_insert_with(|| json!([]));
+    let rules = dns["rules"].as_array_mut().context("Invalid DNS rules")?;
+    rules.retain(|rule| {
+        let tag = rule["tag"].as_str().unwrap_or_default();
+        let matched = rule["match_response"].as_str().unwrap_or_default();
+        !matches!(tag, "resp_primary" | "resp_secondary")
+            && !matches!(matched, "resp_primary" | "resp_secondary")
+    });
+    if settings.fake_ip_enabled && !rules.iter().any(|rule| rule["server"] == "dns-fakeip") {
+        rules.push(json!({"query_type": ["A", "AAAA"], "action": "route", "server": "dns-fakeip"}));
+    }
+    if has_secondary {
+        rules.push(json!({
+            "action": "evaluate", "server": remote_tag, "tag": "resp_primary",
+            "remove_client_subnet": true
+        }));
+        rules.push(json!({
+            "action": "evaluate", "server": secondary_tag, "tag": "resp_secondary",
+            "remove_client_subnet": true
+        }));
+        rules.push(json!({"match_response": "resp_primary", "action": "respond", "race": true}));
+        rules.push(json!({"match_response": "resp_secondary", "action": "respond", "race": true}));
+    }
     Ok(())
+}
+
+/// The profile's own remote resolver upgraded to DoH, used by `auto` mode.
+fn auto_dns_address(servers: &[Value], tag: &str) -> String {
+    let Some(server) = servers.iter().find(|server| server["tag"] == tag) else {
+        return String::new();
+    };
+    let server_type = server["type"].as_str().unwrap_or_default();
+    let host = server["server"].as_str().unwrap_or_default();
+    if !matches!(server_type, "udp" | "tcp") || host.is_empty() {
+        return String::new();
+    }
+    format!("https://{host}/dns-query")
+}
+
+fn build_dns_server(tag: &str, address: &str, detour: &str, local_resolver: &str) -> Value {
+    let mut server = dns::parse_dns_address(address);
+    let host = server
+        .get("server")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    if !host.is_empty() && host.parse::<IpAddr>().is_err() {
+        server.insert("domain_resolver".into(), json!(local_resolver));
+    }
+    if detour != "direct" {
+        server.insert("detour".into(), json!(detour));
+    }
+    server.insert("tag".into(), json!(tag));
+    Value::Object(server)
+}
+
+fn upsert_dns_server(servers: &mut Vec<Value>, server: Value) {
+    let tag = server["tag"].clone();
+    if let Some(index) = servers.iter().position(|existing| existing["tag"] == tag) {
+        servers[index] = server;
+    } else {
+        servers.push(server);
+    }
+}
+
+/// Persistent DNS and FakeIP cache across restarts, matching the Android client.
+fn apply_cache_file(config: &mut Value, settings: &AppSettings) {
+    let Some(dir) = crate::settings::data_dir() else {
+        return;
+    };
+    if config["experimental"].is_null() {
+        config["experimental"] = json!({});
+    }
+    let Some(experimental) = config["experimental"].as_object_mut() else {
+        return;
+    };
+    let Some(cache) = experimental
+        .entry("cache_file")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+    else {
+        return;
+    };
+    cache.entry("enabled").or_insert_with(|| json!(true));
+    cache.entry("store_dns").or_insert_with(|| json!(true));
+    cache
+        .entry("path")
+        .or_insert_with(|| json!(dir.join("sing-box-cache.db").to_string_lossy()));
+    if settings.fake_ip_enabled {
+        cache.entry("store_fakeip").or_insert_with(|| json!(true));
+    }
 }
 
 pub(crate) fn profile_config(profile: &Profile, doh: bool) -> Result<Value> {
@@ -851,6 +979,7 @@ fn run(
     chain: &[Profile],
     mode: TunnelMode,
     settings: &AppSettings,
+    log: Option<&CoreLog>,
     probe_port: Option<u16>,
     cancelled: &mpsc::Receiver<()>,
     events: &UnboundedSender<Event>,
@@ -895,7 +1024,7 @@ fn run(
         return Ok(());
     }
 
-    run_core(binary, &config, traffic.as_ref(), cancelled, events)
+    run_core(binary, &config, traffic.as_ref(), log, cancelled, events)
 }
 
 fn verify_core(binary: &Path) -> Result<()> {
@@ -926,7 +1055,7 @@ fn run_blocker(
     if !matches!(cancelled.try_recv(), Err(TryRecvError::Empty)) {
         return Ok(());
     }
-    run_core(binary, &config, None, cancelled, events)
+    run_core(binary, &config, None, None, cancelled, events)
 }
 
 fn blocker_configuration(mode: TunnelMode, settings: &AppSettings) -> Result<Value> {
@@ -961,6 +1090,7 @@ fn run_core(
     binary: PathBuf,
     config: &[u8],
     traffic: Option<&TrafficApi>,
+    log: Option<&CoreLog>,
     cancelled: &mpsc::Receiver<()>,
     events: &UnboundedSender<Event>,
 ) -> Result<()> {
@@ -1000,7 +1130,7 @@ fn run_core(
     if let Some(job) = &job {
         job.assign(&child);
     }
-    let result = monitor(&mut child, config, traffic, cancelled, events);
+    let result = monitor(&mut child, config, traffic, log, cancelled, events);
     stop_child(&mut child);
     result
 }
@@ -1009,13 +1139,18 @@ fn monitor(
     child: &mut Child,
     config: &[u8],
     traffic: Option<&TrafficApi>,
+    log: Option<&CoreLog>,
     cancelled: &mpsc::Receiver<()>,
     events: &UnboundedSender<Event>,
 ) -> Result<()> {
     let stderr = child.stderr.take().context("Missing sing-box stderr")?;
     let (logs, lines) = mpsc::channel();
+    let log = log.cloned();
     thread::spawn(move || {
         for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            if let Some(log) = &log {
+                log.push(line.clone());
+            }
             if logs.send(line).is_err() {
                 break;
             }
@@ -1057,6 +1192,10 @@ fn monitor(
                 "{}",
                 last_error.unwrap_or_else(|| format!("sing-box exited ({status})"))
             );
+        }
+        if !started && started_at.elapsed() >= STARTUP_GRACE {
+            started = true;
+            let _ = events.unbounded_send(Event::Started(traffic.cloned()));
         }
         if !started && started_at.elapsed() >= STARTUP_TIMEOUT {
             bail!("sing-box startup timed out");
@@ -1515,6 +1654,69 @@ mod tests {
         );
 
         check_with_core(&config, "advanced options");
+    }
+
+    #[test]
+    fn core_log_settings_shape_the_log_section() {
+        let profile = Profile {
+            uri: "socks://127.0.0.1:1080".into(),
+            ..Default::default()
+        };
+        let disabled =
+            configuration(&profile, &[], TunnelMode::Proxy, &AppSettings::default()).unwrap();
+        assert_eq!(disabled["log"]["disabled"], true);
+        assert!(disabled["log"]["level"].is_null());
+
+        let settings = AppSettings {
+            core_log_enabled: true,
+            core_log_level: "debug".into(),
+            ..Default::default()
+        };
+        let enabled = configuration(&profile, &[], TunnelMode::Proxy, &settings).unwrap();
+        assert_eq!(enabled["log"]["level"], "debug");
+        assert!(enabled["log"]["disabled"].is_null());
+    }
+
+    #[test]
+    fn dns_race_and_optimistic_cache_produce_a_valid_config() {
+        let profile = Profile {
+            uri: "vless://11111111-1111-1111-1111-111111111111@127.0.0.1:443?security=tls".into(),
+            ..Default::default()
+        };
+        let settings = AppSettings {
+            remote_dns: "adguard".into(),
+            remote_dns_type: "doq".into(),
+            parallel_dns_enabled: true,
+            secondary_remote_dns: "quad9".into(),
+            secondary_remote_dns_type: "dot".into(),
+            ..Default::default()
+        };
+        let config = configuration(&profile, &[], TunnelMode::Tun, &settings).unwrap();
+
+        assert_eq!(config["dns"]["optimistic"], true);
+        assert_eq!(config["dns"]["strategy"], "prefer_ipv4");
+        assert_eq!(config["dns"]["timeout"], "4s");
+        let servers = config["dns"]["servers"].as_array().unwrap();
+        let primary = servers
+            .iter()
+            .find(|server| server["tag"] == "dns-remote")
+            .unwrap();
+        assert_eq!(primary["type"], "quic");
+        assert_eq!(primary["server"], "dns.adguard-dns.com");
+        let secondary = servers
+            .iter()
+            .find(|server| server["tag"] == "dns-remote-secondary")
+            .unwrap();
+        assert_eq!(secondary["type"], "tls");
+        assert_eq!(secondary["server"], "dns.quad9.net");
+        let rules = config["dns"]["rules"].as_array().unwrap();
+        assert!(rules.iter().any(|rule| rule["tag"] == "resp_primary"));
+        assert!(rules
+            .iter()
+            .any(|rule| { rule["match_response"] == "resp_secondary" && rule["race"] == true }));
+        assert_eq!(config["experimental"]["cache_file"]["store_dns"], true);
+
+        check_with_core(&config, "dns race");
     }
 
     #[test]

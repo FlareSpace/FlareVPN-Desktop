@@ -7,6 +7,7 @@ mod elevation;
 mod http;
 mod i18n;
 mod instance;
+mod journal;
 mod json_highlight;
 mod management;
 mod model;

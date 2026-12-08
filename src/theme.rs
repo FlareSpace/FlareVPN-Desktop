@@ -152,7 +152,10 @@ mod tests {
 
         let recolored = String::from_utf8(recolor_svg_with_shift(svg, 120.)).unwrap();
 
-        assert_eq!(recolored, format!(r##"<stop stop-color="#{expected:06x}"/>"##));
+        assert_eq!(
+            recolored,
+            format!(r##"<stop stop-color="#{expected:06x}"/>"##)
+        );
     }
 
     #[test]

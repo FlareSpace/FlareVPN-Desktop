@@ -7,7 +7,7 @@ use gpui::{
 
 use super::obsidian::{button, glyph, gradient, shadow};
 use super::ui;
-use crate::app::{FlareVpnApp, SettingsMenuId, SplitTab, TunnelMode};
+use crate::app::{FlareVpnApp, HomeDialog, SettingsMenuId, SplitTab, TunnelMode};
 use crate::processes::ProcessInfo;
 use crate::theme as colors;
 
@@ -25,7 +25,6 @@ pub fn render(app: &mut FlareVpnApp, cx: &mut Context<FlareVpnApp>) -> AnyElemen
         cx,
     );
     let mut details = Vec::new();
-
     if proxy_mode {
         details.push(
             div()
@@ -141,8 +140,66 @@ pub fn render(app: &mut FlareVpnApp, cx: &mut Context<FlareVpnApp>) -> AnyElemen
                 ],
                 None,
             ),
+            logging_section(app, cx),
         ],
     )
+}
+
+fn logging_section(app: &mut FlareVpnApp, cx: &mut Context<FlareVpnApp>) -> AnyElement {
+    let basic = app.strings().basic_tab;
+    let enabled = app.settings.core_log_enabled;
+    let rows = vec![
+        ui::toggle_row(
+            app,
+            basic.core_log_title,
+            Some(basic.core_log_desc),
+            "core_log_enabled",
+            cx,
+        ),
+        ui::collapsible(
+            "basic-logging",
+            app.expand_gen("basic-logging"),
+            app.expand_animating("basic-logging"),
+            enabled,
+            vec![
+                ui::divider(),
+                ui::dropdown_row(
+                    app,
+                    basic.core_log_level_title,
+                    None,
+                    SettingsMenuId::CoreLogLevel,
+                    cx,
+                ),
+                ui::divider(),
+                journal_row(app, cx),
+            ],
+        ),
+    ];
+    ui::section(basic.logging_title, rows, None)
+}
+
+fn journal_row(app: &mut FlareVpnApp, cx: &mut Context<FlareVpnApp>) -> AnyElement {
+    let t = app.strings();
+    let control = button("open-journal-settings")
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(6.0))
+        .px(px(10.0))
+        .py(px(6.0))
+        .rounded(px(7.0))
+        .bg(rgb(colors::BG_BUTTON))
+        .border_1()
+        .border_color(colors::BORDER)
+        .text_size(px(12.0))
+        .text_color(rgb(colors::TEXT_PRIMARY))
+        .cursor(CursorStyle::PointingHand)
+        .hover(|style| style.bg(rgb(colors::BG_BUTTON_HOVER)))
+        .on_click(
+            cx.listener(|app, _, window, cx| app.open_home_dialog(HomeDialog::Journal, window, cx)),
+        )
+        .child(t.basic_tab.open_journal);
+    ui::row(t.home.journal, None, control)
 }
 
 fn split_entries_row(app: &mut FlareVpnApp, cx: &mut Context<FlareVpnApp>) -> AnyElement {

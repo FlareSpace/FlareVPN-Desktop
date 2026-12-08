@@ -19,6 +19,7 @@ use crate::components::{
     advanced_view, basic_dialog, basic_view, home_view, language_view, management_view,
     personalization_view, ping_tab_view, placeholder_view, subscriptions_tab_view,
 };
+use crate::dns;
 use crate::i18n::{Language, Translations};
 use crate::json_highlight;
 use crate::model::{self, ParsedSubscription, Profile, Subscription, VIRTUAL_SOURCE};
@@ -178,6 +179,10 @@ pub struct FlareVpnApp {
     pub search_collapsed: HashSet<String>,
     pub profile_pages: HashMap<String, usize>,
     pub journal: Vec<String>,
+    pub journal_tab: JournalTab,
+    pub journal_tab_gen: u64,
+    journal_poll_gen: u64,
+    pub core_log: crate::journal::CoreLog,
     pub connected_at: Option<Instant>,
     pub download_speed: u64,
     pub upload_speed: u64,
@@ -283,6 +288,12 @@ pub enum HomeDialog {
     Journal,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum JournalTab {
+    App,
+    Core,
+}
+
 pub struct ProfileEditor {
     pub profile_id: String,
     pub editor: Entity<EditorState>,
@@ -301,11 +312,15 @@ pub enum SettingsMenuId {
     TlsFingerprint,
     TlsSpoofMethod,
     RemoteDns,
+    RemoteDnsType,
+    SecondaryRemoteDns,
+    SecondaryRemoteDnsType,
     NetworkStack,
     PingStyle,
     Language,
     PingModifier,
     ChainModifier,
+    CoreLogLevel,
 }
 
 impl SettingsMenuId {
@@ -317,19 +332,24 @@ impl SettingsMenuId {
             Self::TlsFingerprint => "tls-fingerprint",
             Self::TlsSpoofMethod => "tls-spoof-method",
             Self::RemoteDns => "remote-dns",
+            Self::RemoteDnsType => "remote-dns-type",
+            Self::SecondaryRemoteDns => "secondary-remote-dns",
+            Self::SecondaryRemoteDnsType => "secondary-remote-dns-type",
             Self::NetworkStack => "network-stack",
             Self::PingStyle => "ping-style",
             Self::Language => "language",
             Self::PingModifier => "ping-modifier",
             Self::ChainModifier => "chain-modifier",
+            Self::CoreLogLevel => "core-log-level",
         }
     }
 
     fn width(self) -> f32 {
         match self {
-            Self::RemoteDns | Self::TlsFingerprint => 220.0,
+            Self::RemoteDns | Self::SecondaryRemoteDns | Self::TlsFingerprint => 220.0,
             Self::TlsSpoofMethod => 200.0,
             Self::Language => 190.0,
+            Self::CoreLogLevel => 150.0,
             _ => 170.0,
         }
     }
@@ -339,13 +359,24 @@ impl SettingsMenuId {
             Self::TlsFingerprint => 9,
             Self::TlsSpoofMethod => 5,
             Self::RemoteDns => 6,
+            Self::SecondaryRemoteDns => 5,
+            Self::RemoteDnsType | Self::SecondaryRemoteDnsType => 3,
             Self::MuxProtocol | Self::NetworkStack | Self::PingStyle | Self::Language => 3,
             Self::PingModifier => 4,
             Self::ChainModifier => 5,
+            Self::CoreLogLevel => 5,
             _ => 2,
         };
         12. + options as f32 * 34.
     }
+}
+
+fn log_level_label(level: &str) -> String {
+    let mut label = level.to_string();
+    if let Some(first) = label.get_mut(0..1) {
+        first.make_ascii_uppercase();
+    }
+    label
 }
 
 #[derive(Clone, Debug)]
@@ -353,7 +384,6 @@ pub struct SettingsMenu {
     pub id: SettingsMenuId,
     pub origin: Point<Pixels>,
 }
-
 #[derive(Clone, Debug)]
 pub struct SliderDrag {
     pub key: &'static str,
@@ -487,6 +517,10 @@ impl FlareVpnApp {
             search_collapsed: HashSet::new(),
             profile_pages: HashMap::new(),
             journal: Vec::new(),
+            journal_tab: JournalTab::App,
+            journal_tab_gen: 0,
+            journal_poll_gen: 0,
+            core_log: crate::journal::CoreLog::default(),
             connected_at: None,
             download_speed: 0,
             upload_speed: 0,
@@ -798,11 +832,15 @@ impl FlareVpnApp {
             let _ = crate::system_proxy::capture();
         }
         self.active_mode = self.tunnel_mode;
+        if self.settings.core_log_enabled {
+            self.core_log.clear();
+        }
         let (tunnel, mut events) = match Tunnel::start(
             profile.clone(),
             chain,
             self.tunnel_mode,
             self.settings.clone(),
+            self.core_log.clone(),
         ) {
             Ok(session) => session,
             Err(error) => {
@@ -1153,6 +1191,9 @@ impl FlareVpnApp {
         self.home_dialog_opened_at = Some(Instant::now());
         self.home_dialog_close_started = None;
         self.home_dialog_close_token = self.home_dialog_close_token.wrapping_add(1);
+        if matches!(self.home_dialog, Some(HomeDialog::Journal)) {
+            self.start_journal_poll(cx);
+        }
         if let Some(value) = url {
             self.input("dialog_url")
                 .clone()
@@ -1209,6 +1250,57 @@ impl FlareVpnApp {
         cx.notify();
     }
 
+    fn start_journal_poll(&mut self, cx: &mut Context<Self>) {
+        self.journal_poll_gen = self.journal_poll_gen.wrapping_add(1);
+        let generation = self.journal_poll_gen;
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(500))
+                .await;
+            let active = this
+                .update(cx, |app, cx| {
+                    if app.journal_poll_gen != generation
+                        || !matches!(app.home_dialog, Some(HomeDialog::Journal))
+                    {
+                        return false;
+                    }
+                    cx.notify();
+                    true
+                })
+                .unwrap_or(false);
+            if !active {
+                break;
+            }
+        })
+        .detach();
+    }
+
+    pub fn set_journal_tab(&mut self, tab: JournalTab, cx: &mut Context<Self>) {
+        if self.journal_tab != tab {
+            self.journal_tab = tab;
+            self.journal_tab_gen = self.journal_tab_gen.wrapping_add(1);
+            cx.notify();
+        }
+    }
+
+    pub fn clear_journal(&mut self, cx: &mut Context<Self>) {
+        match self.journal_tab {
+            JournalTab::App => self.journal.clear(),
+            JournalTab::Core => self.core_log.clear(),
+        }
+        cx.notify();
+    }
+
+    pub fn copy_journal(&mut self, cx: &mut Context<Self>) {
+        let lines = match self.journal_tab {
+            JournalTab::App => self.journal.clone(),
+            JournalTab::Core => self.core_log.lines(),
+        };
+        if !lines.is_empty() {
+            cx.write_to_clipboard(ClipboardItem::new_string(lines.join("\n")));
+        }
+    }
+
     pub fn home_dialog_enter_progress(&self) -> f32 {
         let Some(started) = self.home_dialog_opened_at else {
             return 0.;
@@ -1224,7 +1316,7 @@ impl FlareVpnApp {
     }
 
     pub fn open_profile_editor(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let doh = self.settings.remote_dns_doh;
+        let doh = self.settings.remote_dns_type == "doh";
         let Some(text) = self
             .find_profile(id)
             .map(|profile| profile_editor_text(profile, doh))
@@ -1305,7 +1397,7 @@ impl FlareVpnApp {
             return;
         };
 
-        let doh = self.settings.remote_dns_doh;
+        let doh = self.settings.remote_dns_type == "doh";
         let strings = *self.strings();
         let existing = self.subscriptions[subscription_index].profiles[profile_index].clone();
         let parsed = parse_profile_editor(&text, &existing);
@@ -1886,7 +1978,8 @@ impl FlareVpnApp {
     }
 
     pub fn profile_link(&self, id: &str) -> Option<String> {
-        self.find_profile(id).and_then(crate::share::profile_share_link)
+        self.find_profile(id)
+            .and_then(crate::share::profile_share_link)
     }
 
     pub fn copy_profile_link(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -1901,12 +1994,7 @@ impl FlareVpnApp {
         self.show_toast(ToastKind::Success, message, cx);
     }
 
-    pub fn open_profile_qr(
-        &mut self,
-        id: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn open_profile_qr(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.close_profile_menu(cx);
         let Some(link) = self.profile_link(id) else {
             let message = self.strings().home.operation_failed.to_string();
@@ -2547,8 +2635,9 @@ impl FlareVpnApp {
             "fragmentation_enabled" => self.settings.fragmentation_enabled,
             "mux_enabled" => self.settings.mux_enabled,
             "tls_spoof_enabled" => self.settings.tls_spoof_enabled,
-            "remote_dns_doh" => self.settings.remote_dns_doh,
             "remote_dns_strictly_tun" => self.settings.remote_dns_strictly_tun,
+            "dns_optimistic" => self.settings.dns_optimistic,
+            "parallel_dns_enabled" => self.settings.parallel_dns_enabled,
             "fake_ip_enabled" => self.settings.fake_ip_enabled,
             "split_tunneling_enabled" => self.settings.split_tunneling_enabled,
             "reset_chain_on_disconnect" => self.settings.reset_chain_on_disconnect,
@@ -2564,6 +2653,7 @@ impl FlareVpnApp {
             "auto_reconnect" => self.settings.auto_reconnect,
             "kill_switch" => self.settings.kill_switch,
             "expand_subscriptions_on_start" => self.settings.expand_subscriptions_on_start,
+            "core_log_enabled" => self.settings.core_log_enabled,
             _ => false,
         }
     }
@@ -2584,12 +2674,16 @@ impl FlareVpnApp {
                 self.settings.tls_spoof_enabled = value;
                 true
             }
-            "remote_dns_doh" => {
-                self.settings.remote_dns_doh = value;
-                true
-            }
             "remote_dns_strictly_tun" => {
                 self.settings.remote_dns_strictly_tun = value;
+                true
+            }
+            "dns_optimistic" => {
+                self.settings.dns_optimistic = value;
+                true
+            }
+            "parallel_dns_enabled" => {
+                self.settings.parallel_dns_enabled = value;
                 true
             }
             "fake_ip_enabled" => {
@@ -2676,6 +2770,13 @@ impl FlareVpnApp {
                 self.settings.expand_subscriptions_on_start = value;
                 true
             }
+            "core_log_enabled" => {
+                self.settings.core_log_enabled = value;
+                if !value {
+                    self.core_log.clear();
+                }
+                true
+            }
             _ => false,
         };
 
@@ -2685,6 +2786,7 @@ impl FlareVpnApp {
                 "mux_enabled" => self.bump_expand("adv-mux"),
                 "tls_spoof_enabled" => self.bump_expand("adv-tls-spoof"),
                 "split_tunneling_enabled" => self.bump_expand("basic-split"),
+                "core_log_enabled" => self.bump_expand("basic-logging"),
                 "update_interval" | "auto_update" => {
                     self.bump_expand("subs-autoupdate");
                     self.next_auto_updates.clear();
@@ -2793,11 +2895,14 @@ impl FlareVpnApp {
         cx.notify();
     }
 
-    pub fn select_custom_accent(&mut self, cx: &mut Context<Self>) {
+    pub fn select_custom_accent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.settings.accent_custom {
             return;
         }
         self.settings.accent_custom = true;
+        let state = self.input("accent_hex").clone();
+        let value = format!("#{:06X}", self.settings.accent_color);
+        state.update(cx, |state, cx| state.set_value(value, window, cx));
         settings::save(&self.settings);
         cx.notify();
     }
@@ -3001,15 +3106,24 @@ impl FlareVpnApp {
                 }
             },
             SettingsMenuId::TlsSpoofMethod => self.settings.tls_spoof_method.clone(),
-            SettingsMenuId::RemoteDns => match self.settings.remote_dns.as_str() {
-                "auto" => t.common.auto.to_string(),
-                "cloudflare" => "Cloudflare (1.1.1.1)".to_string(),
-                "google" => "Google (8.8.8.8)".to_string(),
-                "adguard" => "AdGuard".to_string(),
-                "quad9" => "Quad9".to_string(),
-                "custom" => t.adv_tab.custom_dns.to_string(),
-                other => other.to_string(),
-            },
+            SettingsMenuId::RemoteDns => self.dns_provider_label(&self.settings.remote_dns),
+            SettingsMenuId::RemoteDnsType => {
+                let encryption = dns::normalize_encryption(
+                    &self.settings.remote_dns,
+                    &self.settings.remote_dns_type,
+                );
+                dns::encryption_label(encryption).to_string()
+            }
+            SettingsMenuId::SecondaryRemoteDns => {
+                self.dns_provider_label(&self.settings.secondary_remote_dns)
+            }
+            SettingsMenuId::SecondaryRemoteDnsType => {
+                let encryption = dns::normalize_encryption(
+                    &self.settings.secondary_remote_dns,
+                    &self.settings.secondary_remote_dns_type,
+                );
+                dns::encryption_label(encryption).to_string()
+            }
             SettingsMenuId::NetworkStack => self.settings.network_stack.clone(),
             SettingsMenuId::PingStyle => match self.settings.ping_display_style {
                 PingDisplayStyle::Time => t.ping_tab.style_time.to_string(),
@@ -3023,6 +3137,20 @@ impl FlareVpnApp {
             },
             SettingsMenuId::PingModifier => self.modifier_label(self.settings.ping_modifier),
             SettingsMenuId::ChainModifier => self.modifier_label(self.settings.chain_modifier),
+            SettingsMenuId::CoreLogLevel => log_level_label(&self.settings.core_log_level),
+        }
+    }
+
+    fn dns_provider_label(&self, provider: &str) -> String {
+        let t = self.strings();
+        match provider {
+            "auto" => t.common.auto.to_string(),
+            "cloudflare" => "Cloudflare".to_string(),
+            "google" => "Google".to_string(),
+            "adguard" => "AdGuard".to_string(),
+            "quad9" => "Quad9".to_string(),
+            "custom" => t.adv_tab.custom_dns.to_string(),
+            other => other.to_string(),
         }
     }
 
@@ -3198,34 +3326,88 @@ impl FlareVpnApp {
                 }
             }
             SettingsMenuId::RemoteDns => {
-                let modes: [(
-                    &'static str,
-                    &'static str,
-                    &'static str,
-                    &'static str,
-                    &'static str,
-                ); 6] = [
-                    ("dns-auto", "auto", t.common.auto, "", ""),
-                    (
-                        "dns-cloudflare",
-                        "cloudflare",
-                        "Cloudflare (1.1.1.1)",
-                        "",
-                        "",
-                    ),
-                    ("dns-google", "google", "Google (8.8.8.8)", "", ""),
-                    ("dns-adguard", "adguard", "AdGuard", "", ""),
-                    ("dns-quad9", "quad9", "Quad9", "", ""),
-                    ("dns-custom", "custom", t.adv_tab.custom_dns, "", ""),
-                ];
-                for (key, mode, label, _, _) in modes {
+                for (key, mode) in [
+                    ("dns-auto", "auto"),
+                    ("dns-cloudflare", "cloudflare"),
+                    ("dns-adguard", "adguard"),
+                    ("dns-google", "google"),
+                    ("dns-quad9", "quad9"),
+                    ("dns-custom", "custom"),
+                ] {
                     let selected = self.settings.remote_dns == mode;
+                    let label = self.dns_provider_label(mode);
                     items.push(ui::dropdown_menu_item(
                         key,
-                        label.to_string(),
+                        label,
                         selected,
                         move |app, cx| {
                             app.settings.remote_dns = mode.to_string();
+                            settings::save(&app.settings);
+                            app.close_settings_menu(cx);
+                        },
+                        cx,
+                    ));
+                }
+            }
+            SettingsMenuId::RemoteDnsType => {
+                let provider = self.settings.remote_dns.clone();
+                for encryption in dns::supported_encryption(&provider) {
+                    let encryption = *encryption;
+                    let selected =
+                        dns::normalize_encryption(&provider, &self.settings.remote_dns_type)
+                            == encryption;
+                    let key = encryption_key("dns-type", encryption);
+                    items.push(ui::dropdown_menu_item(
+                        key,
+                        dns::encryption_label(encryption).to_string(),
+                        selected,
+                        move |app, cx| {
+                            app.settings.remote_dns_type = encryption.to_string();
+                            settings::save(&app.settings);
+                            app.close_settings_menu(cx);
+                        },
+                        cx,
+                    ));
+                }
+            }
+            SettingsMenuId::SecondaryRemoteDns => {
+                for (key, mode) in [
+                    ("secondary-dns-google", "google"),
+                    ("secondary-dns-cloudflare", "cloudflare"),
+                    ("secondary-dns-adguard", "adguard"),
+                    ("secondary-dns-quad9", "quad9"),
+                    ("secondary-dns-custom", "custom"),
+                ] {
+                    let selected = self.settings.secondary_remote_dns == mode;
+                    let label = self.dns_provider_label(mode);
+                    items.push(ui::dropdown_menu_item(
+                        key,
+                        label,
+                        selected,
+                        move |app, cx| {
+                            app.settings.secondary_remote_dns = mode.to_string();
+                            settings::save(&app.settings);
+                            app.close_settings_menu(cx);
+                        },
+                        cx,
+                    ));
+                }
+            }
+            SettingsMenuId::SecondaryRemoteDnsType => {
+                let provider = self.settings.secondary_remote_dns.clone();
+                for encryption in dns::supported_encryption(&provider) {
+                    let encryption = *encryption;
+                    let selected = dns::normalize_encryption(
+                        &provider,
+                        &self.settings.secondary_remote_dns_type,
+                    ) == encryption;
+                    let key = encryption_key("secondary-dns-type", encryption);
+                    items.push(ui::dropdown_menu_item(
+                        key,
+                        dns::encryption_label(encryption).to_string(),
+                        selected,
+                        move |app, cx| {
+                            app.settings.secondary_remote_dns_type = encryption.to_string();
                             settings::save(&app.settings);
                             app.close_settings_menu(cx);
                         },
@@ -3342,6 +3524,28 @@ impl FlareVpnApp {
                         selected,
                         move |app, cx| {
                             app.update_chain_modifier(value, cx);
+                            app.close_settings_menu(cx);
+                        },
+                        cx,
+                    ));
+                }
+            }
+            SettingsMenuId::CoreLogLevel => {
+                for (key, level) in [
+                    ("log-level-debug", "debug"),
+                    ("log-level-info", "info"),
+                    ("log-level-warn", "warn"),
+                    ("log-level-error", "error"),
+                    ("log-level-fatal", "fatal"),
+                ] {
+                    let selected = self.settings.core_log_level == level;
+                    items.push(ui::dropdown_menu_item(
+                        key,
+                        log_level_label(level),
+                        selected,
+                        move |app, cx| {
+                            app.settings.core_log_level = level.to_string();
+                            settings::save(&app.settings);
                             app.close_settings_menu(cx);
                         },
                         cx,
@@ -3485,11 +3689,12 @@ impl FlareVpnApp {
     /// Every settings input, created up front on the first frame. The inputs
     /// are tiny; creating them eagerly keeps the tab render paths free of
     /// window plumbing.
-    const INPUT_KEYS: [&'static str; 17] = [
+    const INPUT_KEYS: [&'static str; 19] = [
         "fragmentation_timeout",
         "mux_concurrency",
         "mtu_value",
         "custom_remote_dns",
+        "secondary_custom_remote_dns",
         "tls_spoof_domain",
         "ping_test_url",
         "user_agent",
@@ -3503,6 +3708,7 @@ impl FlareVpnApp {
         "split_search",
         "mgmt_key",
         "mgmt_rename",
+        "accent_hex",
     ];
 
     fn ensure_all_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3518,6 +3724,7 @@ impl FlareVpnApp {
 
             let placeholder = match key {
                 "custom_remote_dns" => self.strings().adv_tab.custom_dns_placeholder,
+                "secondary_custom_remote_dns" => self.strings().adv_tab.custom_dns_placeholder,
                 "tls_spoof_domain" => self.strings().adv_tab.tls_spoof_placeholder,
                 "ping_test_url" => "https://www.google.com/generate_204",
                 "user_agent" => model::USER_AGENT,
@@ -3564,13 +3771,22 @@ impl FlareVpnApp {
                         gpui_base::input::InputEvent::Change => app.handle_input_change(key, cx),
                         gpui_base::input::InputEvent::Focus => {
                             app.focused_input = Some(key);
+                            if key == "accent_hex" {
+                                let value = format!("#{:06X}", app.settings.accent_color);
+                                if input.read(cx).value().as_ref() != value {
+                                    input
+                                        .update(cx, |state, cx| state.set_value(value, window, cx));
+                                }
+                            }
                             cx.notify();
                         }
                         gpui_base::input::InputEvent::Blur => {
                             if app.focused_input == Some(key) {
                                 app.focused_input = None;
                             }
-                            if numeric || matches!(key, "ping_test_url" | "user_agent") {
+                            if numeric
+                                || matches!(key, "ping_test_url" | "user_agent" | "accent_hex")
+                            {
                                 let saved = app.input_initial_value(key);
                                 if input.read(cx).value().as_ref() != saved {
                                     input
@@ -3623,9 +3839,11 @@ impl FlareVpnApp {
             "mtu_value" => self.settings.mtu_value.to_string(),
             "auto_update_interval" => self.settings.auto_update_interval.to_string(),
             "custom_remote_dns" => self.settings.custom_remote_dns.clone(),
+            "secondary_custom_remote_dns" => self.settings.secondary_custom_remote_dns.clone(),
             "tls_spoof_domain" => self.settings.tls_spoof_domain.clone(),
             "ping_test_url" => self.settings.ping_test_url.clone(),
             "user_agent" => self.settings.user_agent.clone(),
+            "accent_hex" => format!("#{:06X}", self.settings.accent_color),
             _ => String::new(),
         }
     }
@@ -3665,6 +3883,11 @@ impl FlareVpnApp {
                 settings::save(&self.settings);
                 cx.notify();
             }
+            "secondary_custom_remote_dns" => {
+                self.settings.secondary_custom_remote_dns = text;
+                settings::save(&self.settings);
+                cx.notify();
+            }
             "tls_spoof_domain" => {
                 self.settings.tls_spoof_domain = text;
                 settings::save(&self.settings);
@@ -3692,6 +3915,19 @@ impl FlareVpnApp {
                 };
                 settings::save(&self.settings);
                 cx.notify();
+            }
+            "accent_hex" => {
+                let digits = text.trim_start_matches('#');
+                if digits.len() == 6 {
+                    if let Ok(color) = u32::from_str_radix(digits, 16) {
+                        self.settings.accent_color = color;
+                        self.settings.accent_custom = true;
+                        colors::set_accent(color);
+                        Self::refresh_theme_assets(cx);
+                        settings::save(&self.settings);
+                        cx.notify();
+                    }
+                }
             }
             _ => {}
         }
@@ -3861,6 +4097,17 @@ impl FlareVpnApp {
             )
             .when_some(basic_dialog(self, cx), |root, dialog| root.child(dialog))
             .into_any_element()
+    }
+}
+
+fn encryption_key(prefix: &'static str, encryption: &'static str) -> &'static str {
+    match (prefix, encryption) {
+        ("dns-type", "dot") => "dns-type-dot",
+        ("dns-type", "doq") => "dns-type-doq",
+        ("dns-type", _) => "dns-type-doh",
+        ("secondary-dns-type", "dot") => "secondary-dns-type-dot",
+        ("secondary-dns-type", "doq") => "secondary-dns-type-doq",
+        _ => "secondary-dns-type-doh",
     }
 }
 
@@ -4296,6 +4543,7 @@ mod tests {
         cx.run_until_parked();
 
         assert!(ui.debug_bounds("accent-custom").is_some());
+        assert!(ui.debug_bounds("accent-hex").is_some());
         assert!(ui.debug_bounds("background-replace").is_some());
         assert!(ui.debug_bounds("background-remove").is_some());
     }

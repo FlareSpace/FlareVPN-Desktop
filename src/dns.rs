@@ -197,6 +197,8 @@ fn parse_host_and_port(input: &str) -> (String, Option<u16>) {
     (str.to_string(), None)
 }
 
+pub use crate::parser::dns::{encryption_label, normalize_encryption, supported_encryption};
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -270,5 +272,34 @@ mod tests {
             parse_custom_dns_address("1.1.1.1", false).type_label(),
             "UDP"
         );
+    }
+
+    #[test]
+    fn provider_encryption_support() {
+        assert_eq!(supported_encryption("cloudflare"), &["doh", "dot"]);
+        assert_eq!(supported_encryption("adguard"), &["doh", "dot", "doq"]);
+        assert_eq!(normalize_encryption("cloudflare", "doq"), "doh");
+        assert_eq!(normalize_encryption("adguard", "doq"), "doq");
+        assert_eq!(encryption_label("doq"), "DoQ");
+    }
+
+    #[test]
+    fn resolves_provider_addresses() {
+        use crate::parser::dns::provider_address;
+
+        assert_eq!(provider_address("cloudflare", "dot", ""), "tls://1.1.1.1");
+        assert_eq!(
+            provider_address("adguard", "doq", ""),
+            "quic://dns.adguard-dns.com"
+        );
+        assert_eq!(
+            provider_address("google", "doh", ""),
+            "https://dns.google/dns-query"
+        );
+        assert_eq!(
+            provider_address("custom", "doh", "  tls://dns.example  "),
+            "tls://dns.example"
+        );
+        assert_eq!(provider_address("auto", "doh", ""), "");
     }
 }
