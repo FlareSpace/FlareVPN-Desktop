@@ -68,6 +68,9 @@ mod platform {
         handle: Option<HANDLE>,
     }
 
+    // Kernel mutex handles may be released from any thread.
+    unsafe impl Send for Guard {}
+
     impl Drop for Guard {
         fn drop(&mut self) {
             if let Some(handle) = self.handle {
