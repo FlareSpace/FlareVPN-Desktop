@@ -123,18 +123,18 @@ Summary: Fast and secure VPN client built with GPUI and powered by sing-box
 License: GPL-3.0-only
 URL: https://github.com/FlareSpace/FlareVPN-Desktop
 BuildArch: x86_64
-Requires: libxkbcommon
-Requires: libxkbcommon-x11
-Requires: wayland
-Requires: libX11
-Requires: libxcb
-Requires: vulkan-loader
-Requires: fontconfig
-Requires: freetype
-Requires: mesa-libGL
-Requires: mesa-libEGL
-Requires: dbus-libs
-Requires: libcap
+Requires: (libxkbcommon or libxkbcommon0)
+Requires: (libxkbcommon-x11 or libxkbcommon-x11-0)
+Requires: (wayland or libwayland-client0)
+Requires: (libX11 or libX11-6)
+Requires: (libxcb or libxcb1)
+Requires: (vulkan-loader or libvulkan1)
+Requires: (fontconfig or libfontconfig1)
+Requires: (freetype or libfreetype6)
+Requires: (mesa-libGL or libGL1)
+Requires: (mesa-libEGL or libEGL1)
+Requires: (dbus-libs or libdbus-1-3)
+Requires: (libcap or libcap-progs)
 Requires: polkit
 Source0: $app
 Source1: $core

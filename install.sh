@@ -37,11 +37,22 @@ die() {
     exit 1
 }
 
+usage() {
+    cat <<EOF
+Flare VPN installer
+
+Usage:
+  install.sh              install or update Flare VPN
+  install.sh --uninstall  remove Flare VPN
+  install.sh --help       show this message
+EOF
+}
+
 banner() {
     printf '\n%s' "$accent"
     cat <<'BANNER'
   ┌──────────────────────────────────────────────┐
-  │   FLARE VPN   ·   OBSIDIAN   ·   2.0         │
+  │   FLARE VPN   ·   OBSIDIAN                   │
   │   fast start for Linux                       │
   └──────────────────────────────────────────────┘
 BANNER
@@ -66,10 +77,42 @@ download() {
     url=$1
     destination=$2
     if have curl; then
-        curl -fL --retry 3 --progress-bar -o "$destination" "$url"
+        if [ -t 2 ]; then
+            curl -fL --retry 3 --progress-bar -o "$destination" "$url"
+        else
+            curl -fL --retry 3 --no-progress-meter -o "$destination" "$url"
+        fi
     else
-        wget --progress=bar:force -O "$destination" "$url"
+        if [ -t 2 ]; then
+            wget --progress=bar:force -O "$destination" "$url"
+        else
+            wget -q -O "$destination" "$url"
+        fi
     fi
+}
+
+checksum() {
+    if have sha256sum; then
+        sha256sum "$1" | cut -d' ' -f1
+    elif have shasum; then
+        shasum -a 256 "$1" | cut -d' ' -f1
+    else
+        die "sha256sum or shasum is required to verify the download"
+    fi
+}
+
+verify() {
+    archive=$1
+    asset=$2
+    sums="$tmp/SHA256SUMS"
+    step "Verifying download"
+    fetch "https://github.com/$REPO/releases/download/$tag/SHA256SUMS" >"$sums" ||
+        die "could not download SHA256SUMS for $tag"
+    expected=$(awk -v name="$asset" '$2 == name || $2 == "./" name { print $1 }' "$sums" | head -n 1)
+    [ -n "$expected" ] || die "no checksum listed for $asset"
+    actual=$(checksum "$archive")
+    [ "$actual" = "$expected" ] || die "checksum mismatch for $asset"
+    ok "checksum verified"
 }
 
 latest_tag() {
@@ -118,6 +161,10 @@ install_portable() {
     $SUDO mv "$tmp/squashfs-root" "$prefix/app"
     $SUDO ln -sf "$prefix/app/AppRun" /usr/local/bin/flarevpn
 
+    if ! have setcap; then
+        warn "setcap is missing; TUN mode will need manual capabilities"
+    fi
+
     for core in "$prefix"/app/usr/bin/sing-box-*; do
         if [ -f "$core" ] && have setcap; then
             $SUDO setcap 'cap_net_admin,cap_net_raw,cap_sys_ptrace,cap_dac_read_search+ep' "$core" || true
@@ -150,6 +197,51 @@ EOF
     fi
     have update-desktop-database && $SUDO update-desktop-database -q || true
 }
+
+uninstall_app() {
+    step "Removing Flare VPN"
+    case "$kind" in
+        deb)
+            $SUDO env DEBIAN_FRONTEND=noninteractive apt-get remove -y "$APP"
+            ;;
+        arch)
+            $SUDO pacman -Rns --noconfirm "$APP"
+            ;;
+        rpm)
+            if [ "$manager" = dnf ]; then
+                $SUDO dnf remove -y "$APP"
+            else
+                $SUDO zypper --non-interactive remove -y "$APP"
+            fi
+            ;;
+        appimage)
+            $SUDO rm -rf /opt/flarevpn
+            $SUDO rm -f /usr/local/bin/flarevpn
+            $SUDO rm -f /usr/share/applications/com.flare.vpn.desktop
+            $SUDO rm -f /usr/share/icons/hicolor/256x256/apps/com.flare.vpn.png
+            $SUDO rm -f /usr/share/metainfo/com.flare.vpn.appdata.xml
+            ;;
+    esac
+    $SUDO rm -f /etc/polkit-1/rules.d/10-flarevpn-resolved.rules
+    $SUDO rm -f /etc/polkit-1/localauthority/50-local.d/10-flarevpn-resolved.pkla
+    have update-desktop-database && $SUDO update-desktop-database -q || true
+    ok "Flare VPN removed"
+}
+
+case "${1:-}" in
+    -h | --help)
+        usage
+        exit 0
+        ;;
+    --uninstall)
+        uninstall_requested=1
+        ;;
+    "")
+        ;;
+    *)
+        die "unknown option: $1 (try --help)"
+        ;;
+esac
 
 banner
 
@@ -190,6 +282,11 @@ else
 fi
 ok "package manager: $manager"
 
+if [ "${uninstall_requested:-0}" -eq 1 ]; then
+    uninstall_app
+    exit 0
+fi
+
 step "Resolving latest release"
 tag=$(latest_tag)
 [ -n "$tag" ] || die "could not resolve the latest release"
@@ -215,6 +312,7 @@ step "Downloading $asset"
 download "$url" "$archive"
 chmod 755 "$archive"
 ok "downloaded $(du -h "$archive" | cut -f1)"
+verify "$archive" "$asset"
 
 step "Installing Flare VPN"
 case "$kind" in
@@ -222,7 +320,9 @@ case "$kind" in
         $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y "$archive"
         ;;
     arch)
-        $SUDO pacman -U --noconfirm "$archive"
+        if ! $SUDO pacman -U --noconfirm "$archive"; then
+            die "pacman could not install the package; run 'pacman -S --needed libxkbcommon wayland libx11 libxcb vulkan-icd-loader fontconfig freetype2 mesa libcap polkit' and retry"
+        fi
         ;;
     rpm)
         if [ "$manager" = dnf ]; then

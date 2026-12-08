@@ -25,7 +25,7 @@ Flare VPN is a fast and secure desktop VPN client built natively with GPUI and p
 curl -fsSL https://github.com/FlareSpace/FlareVPN-Desktop/releases/latest/download/install.sh | sh
 ```
 
-The installer detects the distribution, downloads the matching release and installs Flare VPN. It configures the network privileges required by TUN mode and adds the application menu entry. Debian, Ubuntu, Fedora, RHEL, openSUSE and Arch Linux are supported. Other distributions receive the portable build.
+The installer detects the distribution, downloads the matching release and installs Flare VPN. It verifies the download against the release `SHA256SUMS` before installing, configures the network privileges required by TUN mode and adds the application menu entry. Debian, Ubuntu, Fedora, RHEL, openSUSE and Arch Linux are supported. Other distributions receive the portable build. Run the same command with `--uninstall` to remove Flare VPN.
 
 ### Packages
 
@@ -40,9 +40,17 @@ The installer detects the distribution, downloads the matching release and insta
 
 Download them from the [Releases](https://github.com/FlareSpace/FlareVPN-Desktop/releases) page. For the AppImage run `chmod +x FlareVPN-2.0.1-x86_64.AppImage` once after downloading. The Linux packages and the installer configure the tunnel privileges, so TUN mode starts without a password prompt.
 
+Each release also ships versionless aliases (`FlareVPN-linux-x64.deb`, `FlareVPN-windows-x64-setup.exe`, and so on), so links to `releases/latest/download/` keep working across versions.
+
 ### Windows
 
-Run `FlareVPN-2.0.1-windows-x64-setup.exe`, or extract `FlareVPN-2.0.1-windows-x64.zip` and run `flarevpn-obsidian.exe`. The archive already contains the matching sing-box core. TUN mode asks for administrator rights through the standard Windows UAC prompt.
+Install in one PowerShell command:
+
+```powershell
+irm https://github.com/FlareSpace/FlareVPN-Desktop/releases/latest/download/install.ps1 | iex
+```
+
+The script resolves the latest release, downloads the installer and runs it silently. Alternatively, run `FlareVPN-2.0.1-windows-x64-setup.exe`, or extract `FlareVPN-2.0.1-windows-x64.zip` and run `flarevpn-obsidian.exe`. The archive already contains the matching sing-box core. TUN mode asks for administrator rights through the standard Windows UAC prompt.
 
 ## Build
 
@@ -76,6 +84,7 @@ The script writes the `.deb`, `.rpm`, Arch package and AppImage to `dist/`.
 - `backend/bin/` - prebuilt sing-box cores for Linux and Windows x86-64
 - `packaging/` - Linux and Windows packaging scripts
 - `install.sh` - one-command Linux installer
+- `install.ps1` - one-command Windows installer
 - `.github/workflows/release.yml` - release pipeline
 
 ## Data

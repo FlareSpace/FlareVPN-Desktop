@@ -139,6 +139,8 @@ jobs:
     name: Publish release
     needs: [linux, windows]
     runs-on: ubuntu-22.04
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -148,6 +150,22 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+
+      - name: Create stable asset aliases
+        run: |
+          set -euo pipefail
+          deb=$(ls dist/flarevpn_*_amd64.deb | head -n 1)
+          rpm=$(ls dist/flarevpn-*.x86_64.rpm | head -n 1)
+          arch=$(ls dist/flarevpn-*-x86_64.pkg.tar.zst | head -n 1)
+          appimage=$(ls dist/FlareVPN-*-x86_64.AppImage | head -n 1)
+          setup=$(ls dist/FlareVPN-*-windows-x64-setup.exe | head -n 1)
+          portable=$(ls dist/FlareVPN-*-windows-x64.zip | head -n 1)
+          cp "$deb" dist/FlareVPN-linux-x64.deb
+          cp "$rpm" dist/FlareVPN-linux-x64.rpm
+          cp "$arch" dist/FlareVPN-linux-x64.pkg.tar.zst
+          cp "$appimage" dist/FlareVPN-linux-x64.AppImage
+          cp "$setup" dist/FlareVPN-windows-x64-setup.exe
+          cp "$portable" dist/FlareVPN-windows-x64.zip
 
       - name: Resolve release tag
         id: release
@@ -160,6 +178,14 @@ jobs:
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
 
+      - name: Generate checksums
+        run: |
+          cd dist
+          find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%f\0' |
+            sort -z |
+            xargs -0 sha256sum > SHA256SUMS
+          cat SHA256SUMS
+
       - name: Publish GitHub release
         uses: softprops/action-gh-release@v2
         with:
@@ -171,6 +197,143 @@ jobs:
           files: |
             dist/*
             install.sh
+            install.ps1
           body: |
             # Changelog
             - Improved HTTP module
+
+  installer:
+    name: Installer ${{ matrix.distro }}
+    needs: publish
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - distro: ubuntu
+            image: ubuntu:24.04
+            manager: apt
+          - distro: debian
+            image: debian:12
+            manager: apt
+          - distro: fedora
+            image: fedora:41
+            manager: dnf
+          - distro: opensuse
+            image: opensuse/leap:15.6
+            manager: zypper
+          - distro: arch
+            image: archlinux:latest
+            manager: pacman
+          - distro: portable
+            image: debian:12
+            manager: portable
+    container:
+      image: ${{ matrix.image }}
+    defaults:
+      run:
+        shell: sh
+    steps:
+      - name: Install prerequisites
+        run: |
+          case "${{ matrix.manager }}" in
+            apt)
+              apt-get update
+              apt-get install -y --no-install-recommends curl ca-certificates
+              ;;
+            portable)
+              apt-get update
+              apt-get install -y --no-install-recommends curl ca-certificates libcap2-bin
+              ;;
+            dnf)
+              dnf install -y curl ca-certificates
+              ;;
+            zypper)
+              zypper --non-interactive install curl ca-certificates
+              ;;
+            pacman)
+              pacman -Syu --noconfirm --needed curl ca-certificates
+              ;;
+          esac
+
+      - name: Install and verify
+        env:
+          TAG: ${{ needs.publish.outputs.tag }}
+          MANAGER: ${{ matrix.manager }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -eu
+          version="${TAG#v}"
+          curl -fsSL -o /tmp/install.sh \
+            "https://github.com/$REPO/releases/download/$TAG/install.sh"
+
+          if [ "$MANAGER" = portable ]; then
+            mv /usr/bin/apt-get /usr/bin/apt-get.disabled
+            sh /tmp/install.sh
+            test -x /opt/flarevpn/app/AppRun
+            test -L /usr/local/bin/flarevpn
+            test -f /opt/flarevpn/app/usr/share/applications/com.flare.vpn.desktop
+            echo "portable install ok"
+            exit 0
+          fi
+
+          sh /tmp/install.sh
+          case "$MANAGER" in
+            apt) got=$(dpkg-query -W -f='${Version}' flarevpn) ;;
+            dnf | zypper) got=$(rpm -q --qf '%{VERSION}-%{RELEASE}' flarevpn) ;;
+            pacman) got=$(pacman -Q flarevpn | awk '{print $2}') ;;
+          esac
+          echo "installed: $got"
+          case "$got" in
+            "$version"*) ;;
+            *)
+              echo "version mismatch: $got != $version" >&2
+              exit 1
+              ;;
+          esac
+          test -x /usr/lib/flarevpn/flarevpn-obsidian
+          echo "package install ok"
+
+  windows-installer:
+    name: Windows installer
+    needs: publish
+    runs-on: windows-latest
+    steps:
+      - name: Install and verify
+        shell: pwsh
+        env:
+          TAG: ${{ needs.publish.outputs.tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = $env:TAG.TrimStart('v')
+          $script = Join-Path $env:RUNNER_TEMP 'install.ps1'
+          Invoke-WebRequest -Uri "https://github.com/$env:REPO/releases/download/$env:TAG/install.ps1" -OutFile $script -UseBasicParsing
+
+          $global:LASTEXITCODE = 0
+          & $script
+          if ($LASTEXITCODE -ne 0) {
+              throw "installer exited with code $LASTEXITCODE"
+          }
+
+          $exe = Join-Path $env:ProgramFiles 'Flare VPN\flarevpn-obsidian.exe'
+          if (-not (Test-Path -LiteralPath $exe)) {
+              throw "installed executable not found: $exe"
+          }
+
+          $keys = @(
+              'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
+              'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
+          )
+          $entry = Get-ItemProperty -Path $keys -ErrorAction SilentlyContinue |
+              Where-Object { $_.DisplayName -eq 'Flare VPN' } |
+              Select-Object -First 1
+          if (-not $entry) {
+              throw 'uninstall registry entry not found'
+          }
+
+          Write-Host "installed version: $($entry.DisplayVersion)"
+          if ($entry.DisplayVersion -ne $version) {
+              throw "version mismatch: $($entry.DisplayVersion) != $version"
+          }
+          Write-Host 'windows install ok'
