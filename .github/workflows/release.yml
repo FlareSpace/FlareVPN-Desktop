@@ -172,41 +172,5 @@ jobs:
             dist/*
             install.sh
           body: |
-            ## Flare VPN ${{ steps.release.outputs.version }} Obsidian
-
-            Flare VPN for desktop, rebuilt from the ground up. Obsidian is the 2.0 generation of the client: a native GPUI interface, no webview, lower memory usage and a responsive UI up to 144 FPS.
-
-            ### Highlights
-
-            - New Obsidian design with layered materials and smooth animations
-            - Native interface built with GPUI, no WebView
-            - Several times lower memory usage
-            - Instant UI response and smooth rendering up to 144 FPS
-            - More compact, convenient and thoughtfully redesigned experience
-            - Native tray integration and close-to-tray behavior
-            - VLESS with REALITY and XHTTP, VMess, Trojan, Shadowsocks, Hysteria 2, WireGuard
-            - Mixed, proxy and TUN modes with system-wide routing
-            - Subscriptions, profile management, latency checks and split tunneling
-
-            ### Install on Linux
-
-            ```bash
-            curl -fsSL https://github.com/FlareSpace/FlareVPN-Desktop/releases/latest/download/install.sh | sh
-            ```
-
-            The installer detects your distribution and installs the native package, or falls back to a portable build. TUN privileges and the polkit rule are configured during installation, so the client does not ask for a password on every action.
-
-            ### Install on Windows
-
-            Download `FlareVPN-${{ steps.release.outputs.version }}-windows-x64-setup.exe` and run it, or use the portable `FlareVPN-${{ steps.release.outputs.version }}-windows-x64.zip` archive.
-
-            TUN mode asks for administrator rights once per session through the standard Windows UAC prompt. Proxy mode runs without elevation.
-
-            ### Packages
-
-            - `flarevpn_${{ steps.release.outputs.version }}_amd64.deb` - Debian, Ubuntu and derivatives
-            - `flarevpn-${{ steps.release.outputs.version }}-1.x86_64.rpm` - Fedora, RHEL and openSUSE
-            - `flarevpn-${{ steps.release.outputs.version }}-1-x86_64.pkg.tar.zst` - Arch Linux
-            - `FlareVPN-${{ steps.release.outputs.version }}-x86_64.AppImage` - universal Linux build
-            - `FlareVPN-${{ steps.release.outputs.version }}-windows-x64-setup.exe` - Windows installer
-            - `FlareVPN-${{ steps.release.outputs.version }}-windows-x64.zip` - Windows portable build
+            # Changelog
+            - Improved HTTP module
