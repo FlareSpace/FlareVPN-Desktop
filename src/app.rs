@@ -199,7 +199,7 @@ pub struct FlareVpnApp {
     settings_menu_closing: Option<SettingsMenu>,
     /// Bounds of each dropdown trigger, refreshed every frame by its wrapper.
     dropdown_triggers: HashMap<&'static str, Rc<Cell<Bounds<Pixels>>>>,
-    /// Bumped on every settings tab switch so the content reveal replays.
+    /// Settings tab-switch generation; the content reveal replays on every change.
     settings_tab_gen: u64,
     pub slider_drag: Option<SliderDrag>,
     /// Track bounds per slider key, refreshed every frame by the track canvas
@@ -1710,9 +1710,9 @@ impl FlareVpnApp {
         self.expanded_subscriptions.contains(id)
     }
 
-    /// Bump the expansion counter of a subscription card or a named settings
-    /// collapsible so its expand/collapse animation replays, and mark the
-    /// moment so the animation stays attached only while it runs.
+    /// Expansion counter bump of a subscription card or a named settings
+    /// collapsible, so its expand/collapse animation replays. The moment is
+    /// marked so the animation stays attached only while it runs.
     pub fn bump_expand(&mut self, id: &str) {
         let gen = self.expand_gens.entry(id.to_string()).or_insert(0);
         *gen = gen.wrapping_add(1);
@@ -2159,7 +2159,7 @@ impl FlareVpnApp {
         .detach();
     }
 
-    /// Applies a downloaded subscription. `announce` shows the success/failure
+    /// Downloaded subscription application. `announce` shows the success/failure
     /// toast (manual refreshes announce, auto-updates only count). Returns
     /// whether the refresh succeeded.
     fn finish_refresh(
@@ -2540,7 +2540,7 @@ impl FlareVpnApp {
         .detach();
     }
 
-    /// Reads a boolean settings field by its key name. Unknown keys read as
+    /// Boolean settings field lookup by key name. Unknown keys read as
     /// `false`; the callers only pass the keys listed below.
     pub fn setting_flag(&self, key: &str) -> bool {
         match key {
@@ -2568,7 +2568,7 @@ impl FlareVpnApp {
         }
     }
 
-    /// Writes a boolean settings field and persists the change. The two
+    /// Boolean settings field write with persistence. The two
     /// auto-update modes stay mutually exclusive, like in the Tauri client.
     pub fn update_setting_flag(&mut self, key: &str, value: bool, cx: &mut Context<Self>) {
         let changed = match key {

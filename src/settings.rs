@@ -96,9 +96,9 @@ pub struct AppSettings {
     /// Modifier held while right-clicking a profile to add or remove a chain hop.
     pub chain_modifier: ModifierKey,
 
-    /// Update each subscription after its own announced interval.
+    /// Per-subscription updates after each announced interval.
     pub update_interval: bool,
-    /// Update every subscription on a fixed global interval.
+    /// Fixed global interval updates for every subscription.
     pub auto_update: bool,
     pub auto_update_interval: i64,
     /// Network timeout for subscription downloads, seconds.
@@ -110,17 +110,17 @@ pub struct AppSettings {
     pub send_os: bool,
     pub send_model: bool,
 
-    /// Minimize the window to the system tray instead of quitting on close.
+    /// Window close behavior: minimize to the system tray instead of quitting.
     pub close_to_tray: bool,
-    /// Register the application to start when the user logs in.
+    /// Application registration for launch at user login.
     pub autostart: bool,
-    /// Connect the saved profile as soon as the application starts.
+    /// Connection of the saved profile as soon as the application starts.
     pub auto_connect: bool,
-    /// Reconnect automatically after an unexpected tunnel exit.
+    /// Automatic reconnect after an unexpected tunnel exit.
     pub auto_reconnect: bool,
-    /// Keep traffic blocked while an automatic reconnect is in progress.
+    /// Traffic blocking while an automatic reconnect is in progress.
     pub kill_switch: bool,
-    /// Show subscription cards expanded when the app starts.
+    /// Expanded subscription cards when the app starts.
     pub expand_subscriptions_on_start: bool,
     /// Interface language: `auto`, `en` or `ru`.
     pub language: String,
@@ -219,7 +219,7 @@ impl AppSettings {
             .get_or_insert_with(uuid::Uuid::new_v4);
     }
 
-    /// Normalizes values that cannot be persisted in a broken state.
+    /// Sanitization of values that cannot be persisted in a broken state.
     pub fn sanitize(&mut self) {
         self.tls_spoof_domain = self.tls_spoof_domain.trim().to_lowercase();
         if self.tls_spoof_domain.is_empty() {
@@ -416,7 +416,7 @@ pub fn data_dir() -> Option<PathBuf> {
     Some(data_base_dir()?.join(data_dir_name()))
 }
 
-/// Moves the pre-profile data directory of a release build to its current name.
+/// Migration of the pre-profile data directory of a release build to its current name.
 pub fn migrate_legacy_data_dir() {
     if cfg!(debug_assertions) {
         return;
@@ -436,7 +436,7 @@ fn storage_path() -> Option<PathBuf> {
     Some(data_dir()?.join("settings.json"))
 }
 
-/// Loads settings from disk, falling back to defaults. Broken or partial
+/// Settings loading from disk with defaults as a fallback. Broken or partial
 /// files degrade per-field thanks to `#[serde(default)]`.
 pub fn load() -> AppSettings {
     let Some(path) = storage_path() else {

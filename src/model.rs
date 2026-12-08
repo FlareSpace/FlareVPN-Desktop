@@ -788,7 +788,7 @@ fn profile_from_shadowsocks(uri: &str) -> Result<Profile, String> {
     })
 }
 
-/// Parse a JSON profile (sing-box or Xray). Keeps the original JSON so it can
+/// JSON profile parsing (sing-box or Xray). The original JSON is kept so it can
 /// be handed to the backend later.
 pub fn profile_from_json(text: &str) -> Option<Profile> {
     let value: Value = serde_json::from_str(text).ok()?;
@@ -1188,7 +1188,7 @@ fn parse_interval_to_seconds(value: &str) -> i64 {
     }
 }
 
-/// Reuse profile ids on refresh so ping results and selections survive.
+/// Profile id reuse on refresh so ping results and selections survive.
 pub fn merge_profiles(existing: &[Profile], fresh: Vec<Profile>) -> Vec<Profile> {
     let mut taken = vec![false; existing.len()];
     let mut by_uri: HashMap<&str, VecDeque<usize>> = HashMap::new();

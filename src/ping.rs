@@ -107,7 +107,7 @@ pub fn icmp_ping(host: &str, timeout: Duration) -> PingOutcome {
     }
 }
 
-/// Extracts the first `time=xx.x ms` value from `ping` output. Handles both
+/// Extraction of the first `time=xx.x ms` value from `ping` output. Handles both
 /// the Linux (`time=23.4 ms`) and Windows (`time=23ms`) spellings.
 fn parse_ping_latency(output: &str) -> Option<u64> {
     for token in output.split_whitespace() {

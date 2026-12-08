@@ -413,8 +413,8 @@ fn chain_entry_tag(config: &Value) -> Option<String> {
         .then_some(tag)
 }
 
-/// Points every reference to the entry proxy outbound at the chain exit, so
-/// routing rules and DNS detours reach the destination hop instead of
+/// Redirection of every reference to the entry proxy outbound at the chain
+/// exit, so routing rules and DNS detours reach the destination hop instead of
 /// bypassing the chain. Chain hops themselves are appended after the base
 /// outbounds and stay untouched.
 fn redirect_chain_references(config: &mut Value, base_outbounds: usize, entry: &str, exit: &str) {
@@ -497,7 +497,7 @@ fn chain_hop_primary(profile: &Profile, outbounds: &[Value]) -> Result<String> {
         })
 }
 
-/// Merges every hop profile into the base config, mirroring the Android
+/// Merge of every hop profile into the base config, mirroring the Android
 /// client: hop tags are renamed to avoid collisions, internal references are
 /// remapped, and each hop dials through the previous one so the last hop
 /// becomes the exit.

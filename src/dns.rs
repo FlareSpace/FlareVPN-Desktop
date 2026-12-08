@@ -25,7 +25,7 @@ impl ParsedDnsConfig {
     }
 }
 
-/// Parses a user-provided DNS address into a sing-box server description.
+/// User-provided DNS address parsing into a sing-box server description.
 ///
 /// Supported forms mirror the Tauri client: `doh://`, `dot://`, `doq://`,
 /// `h3://`, `https://`, `tls://`, `quic://`, `udp://`, `tcp://`, bare
