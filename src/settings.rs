@@ -112,10 +112,30 @@ pub struct AppSettings {
 
     /// Minimize the window to the system tray instead of quitting on close.
     pub close_to_tray: bool,
+    /// Register the application to start when the user logs in.
+    pub autostart: bool,
+    /// Connect the saved profile as soon as the application starts.
+    pub auto_connect: bool,
+    /// Reconnect automatically after an unexpected tunnel exit.
+    pub auto_reconnect: bool,
+    /// Keep traffic blocked while an automatic reconnect is in progress.
+    pub kill_switch: bool,
     /// Show subscription cards expanded when the app starts.
     pub expand_subscriptions_on_start: bool,
     /// Interface language: `auto`, `en` or `ru`.
     pub language: String,
+
+    pub accent_color: u32,
+    pub accent_custom: bool,
+    /// Absolute path of the workspace background image.
+    pub background_image: Option<String>,
+
+    /// Session token of the management account.
+    pub jwt_token: Option<String>,
+    /// Whether the session belongs to an account without a linked Telegram.
+    pub anonymous_session: bool,
+    /// Recovery key of an anonymous account.
+    pub account_key: Option<String>,
 }
 
 impl Default for AppSettings {
@@ -172,8 +192,18 @@ impl Default for AppSettings {
             send_os: false,
             send_model: false,
             close_to_tray: true,
+            autostart: false,
+            auto_connect: false,
+            auto_reconnect: true,
+            kill_switch: false,
             expand_subscriptions_on_start: true,
             language: "auto".to_string(),
+            accent_color: crate::theme::DEFAULT_ACCENT,
+            accent_custom: false,
+            background_image: None,
+            jwt_token: None,
+            anonymous_session: false,
+            account_key: None,
         }
     }
 }
@@ -257,6 +287,17 @@ impl AppSettings {
         if !matches!(self.language.as_str(), "auto" | "en" | "ru") {
             self.language = "auto".to_string();
         }
+        self.accent_color &= 0x00ffffff;
+        self.background_image = self
+            .background_image
+            .take()
+            .map(|path| path.trim().to_string())
+            .filter(|path| !path.is_empty());
+        self.jwt_token = normalize_credential(self.jwt_token.take());
+        self.account_key = normalize_credential(self.account_key.take());
+        if self.jwt_token.is_none() {
+            self.anonymous_session = false;
+        }
 
         self.fragmentation_timeout = self.fragmentation_timeout.clamp(10, 3600);
         self.mux_concurrency = self.mux_concurrency.clamp(1, 128);
@@ -339,8 +380,22 @@ pub fn normalize_split_domains(values: &[String]) -> Vec<String> {
     domains
 }
 
-fn storage_path() -> Option<PathBuf> {
-    let base = if cfg!(target_os = "windows") {
+fn normalize_credential(value: Option<String>) -> Option<String> {
+    value
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+fn data_dir_name() -> &'static str {
+    if cfg!(debug_assertions) {
+        "flarevpn-obsidian-dev"
+    } else {
+        "flarevpn-obsidian"
+    }
+}
+
+fn data_base_dir() -> Option<PathBuf> {
+    if cfg!(target_os = "windows") {
         std::env::var_os("APPDATA").map(PathBuf::from)
     } else if cfg!(target_os = "macos") {
         std::env::var_os("HOME")
@@ -354,9 +409,31 @@ fn storage_path() -> Option<PathBuf> {
                     .map(PathBuf::from)
                     .map(|home| home.join(".local/share"))
             })
-    }?;
+    }
+}
 
-    Some(base.join("flarevpn-gpui").join("settings.json"))
+pub fn data_dir() -> Option<PathBuf> {
+    Some(data_base_dir()?.join(data_dir_name()))
+}
+
+/// Moves the pre-profile data directory of a release build to its current name.
+pub fn migrate_legacy_data_dir() {
+    if cfg!(debug_assertions) {
+        return;
+    }
+    let Some(base) = data_base_dir() else {
+        return;
+    };
+    let current = base.join(data_dir_name());
+    let legacy = base.join("flarevpn-gpui");
+    if current.exists() || !legacy.exists() {
+        return;
+    }
+    let _ = fs::rename(legacy, current);
+}
+
+fn storage_path() -> Option<PathBuf> {
+    Some(data_dir()?.join("settings.json"))
 }
 
 /// Loads settings from disk, falling back to defaults. Broken or partial
@@ -499,6 +576,21 @@ mod tests {
         assert_eq!(restored.mux_concurrency, 4);
         assert!(restored.close_to_tray);
         assert!(restored.expand_subscriptions_on_start);
+        assert_eq!(restored.accent_color, crate::theme::DEFAULT_ACCENT);
+        assert!(!restored.accent_custom);
+        assert_eq!(restored.background_image, None);
+    }
+
+    #[test]
+    fn trims_background_image_path() {
+        let mut settings = AppSettings {
+            background_image: Some("  ".into()),
+            ..Default::default()
+        };
+
+        settings.sanitize();
+
+        assert_eq!(settings.background_image, None);
     }
 
     #[test]

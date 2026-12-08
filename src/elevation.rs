@@ -1,3 +1,19 @@
+#[cfg(windows)]
+use anyhow::Result;
+
+/// Administrator-rights check for the current Windows process.
+#[cfg(windows)]
+pub fn is_elevated() -> bool {
+    windows::is_elevated()
+}
+
+/// Elevated relaunch through the Windows UAC prompt so the core can create a
+/// TUN adapter.
+#[cfg(windows)]
+pub fn relaunch(args: &str) -> Result<()> {
+    windows::relaunch(args)
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
     use std::path::{Path, PathBuf};
@@ -14,7 +30,7 @@ mod linux {
             .as_ref()
             .and_then(|path| std::fs::read_to_string(path).ok())
             .is_some_and(|value| value.trim() == marker_value(binary).trim());
-        let authorized = resolved_authorized().unwrap_or(marked);
+        let authorized = resolved_authorized().unwrap_or_else(|| marked || resolved_rule_installed());
         if authorized && has_capabilities(binary) {
             return Ok(());
         }
@@ -124,26 +140,31 @@ mod linux {
         )
     }
 
+    fn resolved_rule_installed() -> bool {
+        [
+            "/etc/polkit-1/rules.d/10-flarevpn-resolved.rules",
+            "/etc/polkit-1/localauthority/50-local.d/10-flarevpn-resolved.pkla",
+        ]
+        .iter()
+        .any(|path| Path::new(path).is_file())
+    }
+
     fn has_capabilities(binary: &Path) -> bool {
         for candidate in ["getcap", "/usr/sbin/getcap", "/sbin/getcap"] {
             let Ok(output) = Command::new(candidate).arg(binary).output() else {
                 continue;
             };
+            let capabilities = String::from_utf8_lossy(&output.stdout);
             return output.status.success()
-                && String::from_utf8_lossy(&output.stdout).contains("cap_net_admin");
+                && ["cap_net_admin", "cap_net_raw", "cap_sys_ptrace", "cap_dac_read_search"]
+                    .iter()
+                    .all(|capability| capabilities.contains(capability));
         }
         false
     }
 
     fn marker_path() -> Option<PathBuf> {
-        let base = std::env::var_os("XDG_DATA_HOME")
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("HOME")
-                    .map(PathBuf::from)
-                    .map(|home| home.join(".local/share"))
-            })?;
-        Some(base.join("flarevpn-gpui").join("linux_setup"))
+        Some(crate::settings::data_dir()?.join("linux_setup"))
     }
 
     fn marker_value(binary: &Path) -> String {
@@ -176,3 +197,64 @@ mod linux {
 
 #[cfg(target_os = "linux")]
 pub use linux::prepare_core;
+
+#[cfg(windows)]
+mod windows {
+    use std::ffi::{c_void, OsStr};
+    use std::os::windows::ffi::OsStrExt;
+
+    use anyhow::{bail, Context, Result};
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    pub fn is_elevated() -> bool {
+        unsafe {
+            let mut token: HANDLE = std::ptr::null_mut();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+                return false;
+            }
+            let mut elevation: TOKEN_ELEVATION = std::mem::zeroed();
+            let mut size = std::mem::size_of::<TOKEN_ELEVATION>() as u32;
+            let ok = GetTokenInformation(
+                token,
+                TokenElevation,
+                &mut elevation as *mut _ as *mut c_void,
+                size,
+                &mut size,
+            );
+            CloseHandle(token);
+            ok != 0 && elevation.TokenIsElevated != 0
+        }
+    }
+
+    pub fn relaunch(args: &str) -> Result<()> {
+        let executable =
+            std::env::current_exe().context("could not resolve the application path")?;
+        let executable = wide(executable.as_os_str());
+        let operation = wide(OsStr::new("runas"));
+        let parameters = wide(OsStr::new(args));
+        let result = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                operation.as_ptr(),
+                executable.as_ptr(),
+                parameters.as_ptr(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if result as isize <= 32 {
+            bail!("administrator authorization was cancelled");
+        }
+        Ok(())
+    }
+
+    fn wide(value: &OsStr) -> Vec<u16> {
+        value.encode_wide().chain(std::iter::once(0)).collect()
+    }
+}

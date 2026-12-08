@@ -1361,23 +1361,7 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 }
 
 fn storage_path() -> Option<PathBuf> {
-    let base = if cfg!(target_os = "windows") {
-        std::env::var_os("APPDATA").map(PathBuf::from)
-    } else if cfg!(target_os = "macos") {
-        std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .map(|home| home.join("Library/Application Support"))
-    } else {
-        std::env::var_os("XDG_DATA_HOME")
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("HOME")
-                    .map(PathBuf::from)
-                    .map(|home| home.join(".local/share"))
-            })
-    }?;
-
-    Some(base.join("flarevpn-gpui").join("subscriptions.json"))
+    Some(crate::settings::data_dir()?.join("subscriptions.json"))
 }
 
 pub fn load_subscriptions() -> Vec<Subscription> {
@@ -1613,7 +1597,12 @@ mod tests {
 
     #[test]
     fn merge_matches_json_profiles_by_name() {
-        let existing = vec![test_profile("json-id", "Alpha", JSON_PROFILE_URI, "a.example")];
+        let existing = vec![test_profile(
+            "json-id",
+            "Alpha",
+            JSON_PROFILE_URI,
+            "a.example",
+        )];
         let fresh = vec![test_profile("", "Alpha", JSON_PROFILE_URI, "b.example")];
 
         let merged = merge_profiles(&existing, fresh);

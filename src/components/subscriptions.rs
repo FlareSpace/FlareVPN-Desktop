@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use gpui::{
-    div, ease_out_quint, prelude::*, px, relative, rgb, rgba, Animation, AnimationExt as _,
+    div, ease_out_quint, prelude::*, px, relative, rgb, rgba, svg, Animation, AnimationExt as _,
     AnyElement, ClickEvent, Context, FontWeight, SharedString, Transformation,
 };
 use gpui_base::{Scrollbar, ScrollbarMode};
@@ -11,15 +11,23 @@ use crate::i18n::Language;
 use crate::model::{self, Profile, Subscription};
 use crate::ping::PingOutcome;
 use crate::settings::PingDisplayStyle;
+use crate::theme as colors;
 
-use super::obsidian::{
-    button, glyph, gradient, icon_button, icon_button_without_tooltip, shadow, EMBER,
-};
+use super::obsidian::{button, glyph, gradient, icon_button, icon_button_without_tooltip, shadow};
 
 const ROW_STEP: f32 = 49.;
 const ROW_HEIGHT: f32 = 47.;
 const EXPAND_DURATION: Duration = Duration::from_millis(200);
 const SELECTION_DURATION: Duration = Duration::from_millis(180);
+const PING_DOT_CYCLE: Duration = Duration::from_millis(900);
+const PING_REVEAL: Duration = Duration::from_millis(220);
+/// Every animation frame re-lays out the whole window, so per-row ping
+/// animations are dropped once the profile list renders more rows than this;
+/// result updates keep flowing through coalesced repaints instead.
+const MAX_ANIMATED_ROWS: usize = 40;
+const PING_GOOD: u32 = 0x8fd4a2;
+const PING_MEDIUM: u32 = 0xe6c07a;
+const PING_BAD: u32 = 0xe07a72;
 
 pub fn render(
     app: &FlareVpnApp,
@@ -31,26 +39,55 @@ pub fn render(
     let t = app.strings();
     let input = app.input("profile_search");
     let query = input.read(cx).value().trim().to_lowercase();
-    let mut cards = Vec::new();
+    let searching = !query.is_empty();
+    let mut visible_cards = Vec::new();
+    let mut rendered_rows = 0usize;
     for subscription in &app.subscriptions {
-        let title_matches = subscription_name(app, subscription)
-            .to_lowercase()
-            .contains(&query);
-        let profiles: Vec<_> = subscription
-            .profiles
-            .iter()
-            .filter(|profile| {
-                title_matches
-                    || profile.name.to_lowercase().contains(&query)
-                    || model::profile_display(profile)
-                        .to_lowercase()
-                        .contains(&query)
-            })
-            .collect();
-        if title_matches || !profiles.is_empty() {
-            cards.push(card(app, subscription, &profiles, !query.is_empty(), cx));
+        let title_matches = searching
+            && subscription_name(app, subscription)
+                .to_lowercase()
+                .contains(&query);
+        let profiles: Vec<_> = if !searching || title_matches {
+            subscription.profiles.iter().collect()
+        } else {
+            subscription
+                .profiles
+                .iter()
+                .filter(|profile| {
+                    profile.name.to_lowercase().contains(&query)
+                        || model::profile_display(profile)
+                            .to_lowercase()
+                            .contains(&query)
+                })
+                .collect()
+        };
+        let expanded = if searching {
+            !app.search_collapsed.contains(&subscription.id)
+        } else {
+            app.is_subscription_expanded(&subscription.id)
+        };
+        if !searching || title_matches || !profiles.is_empty() {
+            if expanded {
+                rendered_rows += app.profile_page(&subscription.id).min(profiles.len());
+            }
+            visible_cards.push((subscription, profiles, expanded));
         }
     }
+    let animate_rows = rendered_rows <= MAX_ANIMATED_ROWS;
+    let cards: Vec<_> = visible_cards
+        .into_iter()
+        .map(|(subscription, profiles, expanded)| {
+            card(
+                app,
+                subscription,
+                &profiles,
+                expanded,
+                searching,
+                animate_rows,
+                cx,
+            )
+        })
+        .collect();
 
     let remote_count = app
         .subscriptions
@@ -116,7 +153,9 @@ pub fn render(
                                 16.,
                                 0xe0d9d7,
                             )
-                            .group_hover("add-profile", |style| style.text_color(rgb(EMBER))),
+                            .group_hover("add-profile", |style| {
+                                style.text_color(rgb(colors::accent()))
+                            }),
                         ),
                 ),
         )
@@ -133,7 +172,7 @@ pub fn render(
                 .rounded(px(7.))
                 .border_1()
                 .border_color(rgba(if app.input_focused(input) {
-                    0xc995735f
+                    colors::accent_alpha(0x5f)
                 } else {
                     0xffffff0a
                 }))
@@ -161,7 +200,10 @@ pub fn render(
                         .pl(px(if compact { 9. } else { 13. }))
                         .pr(px(if compact { 19. } else { 23. }))
                         .pb(px(if compact { 12. } else { 15. }))
-                        .on_scroll(cx.listener(|app, _, _, cx| app.close_sub_menu(cx)))
+                        .on_scroll(cx.listener(|app, _, _, cx| {
+                            app.close_sub_menu(cx);
+                            app.close_profile_menu(cx);
+                        }))
                         .children(cards)
                         .when(empty, |list| {
                             list.child(
@@ -240,18 +282,16 @@ fn card(
     app: &FlareVpnApp,
     sub: &Subscription,
     profiles: &[&Profile],
+    expanded: bool,
     searching: bool,
+    animate_rows: bool,
     cx: &mut Context<FlareVpnApp>,
 ) -> AnyElement {
-    let expanded = if searching {
-        !app.search_collapsed.contains(&sub.id)
-    } else {
-        app.is_subscription_expanded(&sub.id)
-    };
     let active = sub
         .profiles
         .iter()
         .any(|p| Some(p.id.as_str()) == app.selected_profile.as_deref());
+    let page = app.profile_page(&sub.id).min(profiles.len());
     let id = sub.id.clone();
 
     let chevron = glyph("chev", 14., 0x96919a);
@@ -332,14 +372,14 @@ fn card(
                                 .child(subscription_name(app, sub).to_owned()),
                         ),
                 )
-                .child(subscription_actions(app, sub, cx)),
+                .child(subscription_actions(app, sub, animate_rows, cx)),
         )
         .when_some(usage(app, sub), |card, usage| card.child(usage));
 
     if !profiles.is_empty() && (expanded || animated) {
-        let visible = &profiles[..app.profile_page(&sub.id).min(profiles.len())];
+        let visible = &profiles[..page];
         let remaining = profiles.len() - visible.len();
-        let rows = profile_rows(app, visible, cx);
+        let rows = profile_rows(app, visible, animate_rows, cx);
         let row_count = visible.len() + usize::from(remaining > 0);
         if animated {
             let height = 9. + ROW_STEP * row_count as f32;
@@ -381,7 +421,7 @@ fn show_more_row(
         .text_size(px(11.5))
         .text_color(rgb(0xa29ca5))
         .cursor_pointer()
-        .hover(|style| style.bg(rgba(0xffffff07)).text_color(rgb(EMBER)))
+        .hover(|style| style.bg(rgba(0xffffff07)).text_color(rgb(colors::accent())))
         .on_click(cx.listener(move |app, _, _, cx| app.show_more_profiles(&id, cx)))
         .child(label)
         .into_any_element()
@@ -390,6 +430,7 @@ fn show_more_row(
 fn subscription_actions(
     app: &FlareVpnApp,
     sub: &Subscription,
+    animate: bool,
     cx: &mut Context<FlareVpnApp>,
 ) -> impl IntoElement {
     let home = &app.strings().home;
@@ -414,7 +455,7 @@ fn subscription_actions(
                     .on_click(cx.listener(move |app, _, _, cx| {
                         app.refresh_subscription(refresh_id.clone(), cx)
                     }))
-                    .child(action_icon("refresh", refreshing, true)),
+                    .child(action_icon("refresh", refreshing, true, animate)),
             )
         })
         .child(
@@ -425,7 +466,7 @@ fn subscription_actions(
                         cx.listener(move |app, _, _, cx| app.ping_subscription(&ping_id, cx)),
                     )
                 })
-                .child(action_icon("gauge", pinging, false)),
+                .child(action_icon("gauge", pinging, false, animate)),
         )
         .child(
             icon_button_without_tooltip("more", home.subscription_menu, 25., 26.)
@@ -448,14 +489,18 @@ fn subscription_actions(
                         cx,
                     );
                 }))
-                .child(action_icon("more", false, false)),
+                .child(action_icon("more", false, false, animate)),
         )
 }
 
-fn action_icon(name: &'static str, busy: bool, spin: bool) -> AnyElement {
-    let icon = glyph(name, 15., 0x97939b).group_hover(name, |style| style.text_color(rgb(EMBER)));
+fn action_icon(name: &'static str, busy: bool, spin: bool, animate: bool) -> AnyElement {
+    let icon = glyph(name, 15., 0x97939b)
+        .group_hover(name, |style| style.text_color(rgb(colors::accent())));
     if !busy {
         return icon.into_any_element();
+    }
+    if !animate {
+        return icon.text_color(rgb(colors::accent())).into_any_element();
     }
     if spin {
         return icon
@@ -591,7 +636,11 @@ fn traffic(app: &FlareVpnApp, sub: &Subscription) -> impl IntoElement {
                             .w(relative(fraction))
                             .h_full()
                             .rounded(px(3.))
-                            .bg(gradient(90., 0xc98963ff, 0xf6c6a5ff)),
+                            .bg(gradient(
+                                90.,
+                                colors::accent_alpha(0xff),
+                                colors::accent_alpha(0x99),
+                            )),
                     ),
             )
         })
@@ -600,6 +649,7 @@ fn traffic(app: &FlareVpnApp, sub: &Subscription) -> impl IntoElement {
 fn profile_rows(
     app: &FlareVpnApp,
     profiles: &[&Profile],
+    animate: bool,
     cx: &mut Context<FlareVpnApp>,
 ) -> impl IntoElement {
     let selection = profiles
@@ -615,8 +665,12 @@ fn profile_rows(
             .h(px(ROW_HEIGHT))
             .rounded(px(6.))
             .border_1()
-            .border_color(rgba(0xe6a47e25))
-            .bg(gradient(100., 0x49362f85, 0x382d3080))
+            .border_color(rgba(colors::accent_alpha(0x25)))
+            .bg(gradient(
+                100.,
+                colors::accent_alpha(0x33),
+                colors::accent_alpha(0x18),
+            ))
             .child(
                 div()
                     .absolute()
@@ -625,8 +679,8 @@ fn profile_rows(
                     .bottom(px(9.))
                     .w(px(2.))
                     .rounded(px(2.))
-                    .bg(rgb(0xeeb18b))
-                    .shadow(vec![shadow(0., 7., 0., 0xeeb18b32)]),
+                    .bg(rgb(colors::accent()))
+                    .shadow(vec![shadow(0., 7., 0., colors::accent_alpha(0x32))]),
             );
         if let Some((previous, changed)) = &app.previous_selection {
             if changed.elapsed() < SELECTION_DURATION {
@@ -653,7 +707,7 @@ fn profile_rows(
     });
     let rows = profiles
         .iter()
-        .map(|profile| profile_row(app, profile, cx))
+        .map(|profile| profile_row(app, profile, animate, cx))
         .collect::<Vec<_>>();
     div()
         .relative()
@@ -671,6 +725,7 @@ fn profile_rows(
 fn profile_row(
     app: &FlareVpnApp,
     profile: &Profile,
+    animate: bool,
     cx: &mut Context<FlareVpnApp>,
 ) -> impl IntoElement {
     let selected = Some(profile.id.as_str()) == app.selected_profile.as_deref();
@@ -707,11 +762,26 @@ fn profile_row(
         }))
         .on_mouse_down(
             gpui::MouseButton::Right,
-            cx.listener(move |app, event: &gpui::MouseDownEvent, _, cx| {
+            cx.listener(move |app, event: &gpui::MouseDownEvent, window, cx| {
+                cx.stop_propagation();
                 if app.settings.chain_modifier.active(&event.modifiers) {
-                    cx.stop_propagation();
                     app.toggle_chain_profile(&chain_id, cx);
+                    return;
                 }
+                let viewport = window.viewport_size();
+                let origin = gpui::point(
+                    event
+                        .position
+                        .x
+                        .min(viewport.width - px(193.))
+                        .max(px(8.)),
+                    event
+                        .position
+                        .y
+                        .min(viewport.height - px(120.))
+                        .max(px(8.)),
+                );
+                app.open_profile_menu(&chain_id, origin, cx);
             }),
         )
         .when_some(chain_position, |row, index| {
@@ -723,8 +793,8 @@ fn profile_row(
                     .justify_center()
                     .size(px(16.))
                     .rounded_full()
-                    .bg(rgba(0xefb28c24))
-                    .text_color(rgb(EMBER))
+                    .bg(rgba(colors::accent_alpha(0x24)))
+                    .text_color(rgb(colors::accent()))
                     .text_size(px(9.5))
                     .line_height(px(11.))
                     .child((index + 1).to_string()),
@@ -743,7 +813,7 @@ fn profile_row(
                         .text_size(px(12.5))
                         .line_height(px(15.))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(if selected { 0xf9ddc9 } else { 0xf2efeb }))
+                        .text_color(rgb(if selected { colors::accent() } else { 0xf2efeb }))
                         .child(profile.name.clone()),
                 )
                 .child(
@@ -777,41 +847,123 @@ fn profile_row(
                         app.ping_profile(&ping_id, cx);
                     }))
                     .on_mouse_down(gpui::MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                    .child(latency(app, state)),
+                    .child(latency(app, &profile.id, state, animate)),
             )
         })
 }
 
-fn latency(app: &FlareVpnApp, state: &PingState) -> AnyElement {
+fn latency(app: &FlareVpnApp, profile_id: &str, state: &PingState, animate: bool) -> AnyElement {
     let t = app.strings();
+    let style = app.settings.ping_display_style;
     match state {
-        PingState::Loading => div().child("…").into_any_element(),
+        PingState::Loading if animate => loading_dots(),
+        PingState::Loading => static_loading_dots(),
         PingState::Done(PingOutcome::Latency(ms)) => {
-            let style = app.settings.ping_display_style;
-            let color = match ms {
-                0..=300 => 0xa9d2b7,
-                301..=800 => 0xe9b38e,
-                _ => 0xd97f76,
-            };
-            div()
-                .flex()
-                .items_center()
-                .gap(px(5.))
-                .when(style != PingDisplayStyle::Time, |label| {
-                    label.child(div().size(px(6.)).rounded_full().bg(rgb(color)))
-                })
-                .when(style != PingDisplayStyle::Icon, |label| {
-                    label.child(format!("{ms} ms"))
-                })
-                .into_any_element()
+            let (color, icon) = ping_quality(*ms);
+            settle(
+                app,
+                profile_id,
+                animate,
+                ping_label(style, color, icon, format!("{ms} ms")),
+            )
         }
-        PingState::Done(outcome) => div()
-            .text_color(rgb(0xd97f76))
-            .child(match outcome {
+        PingState::Done(outcome) => {
+            let message = match outcome {
                 PingOutcome::Timeout => t.ping_timeout,
                 PingOutcome::NoAddress => t.ping_no_address,
                 _ => t.ping_error,
-            })
-            .into_any_element(),
+            };
+            settle(
+                app,
+                profile_id,
+                animate,
+                ping_label(style, PING_BAD, "icons/ping-bad.svg", message.to_string()),
+            )
+        }
     }
+}
+
+fn ping_label(style: PingDisplayStyle, color: u32, icon: &'static str, value: String) -> gpui::Div {
+    let label = div()
+        .flex()
+        .items_center()
+        .gap(px(5.))
+        .text_color(rgb(color));
+    match style {
+        PingDisplayStyle::Time => label.child(value),
+        PingDisplayStyle::Icon => label.child(ping_icon(icon, color)),
+        PingDisplayStyle::Both => label.child(ping_icon(icon, color)).child(value),
+    }
+}
+
+fn static_loading_dots() -> AnyElement {
+    let mut dots = div().flex().items_end().gap(px(3.5)).h(px(11.));
+    for _ in 0..3 {
+        dots = dots.child(div().size(px(4.)).rounded_full().bg(rgb(0x9b98a0)));
+    }
+    dots.into_any_element()
+}
+
+fn loading_dots() -> AnyElement {
+    let mut dots = div().flex().items_end().gap(px(3.5)).h(px(11.)).opacity(0.);
+    for index in 0..3usize {
+        let dot = div()
+            .relative()
+            .size(px(4.))
+            .rounded_full()
+            .bg(rgb(0x9b98a0));
+        dots = dots.child(dot.with_animation(
+            ("ping-dot", index as u64),
+            Animation::new(PING_DOT_CYCLE).repeat_synced(),
+            move |dot, delta| dot.top(px(-dot_lift(delta, index) * 2.6)),
+        ));
+    }
+    dots.with_animation(
+        "ping-dots-enter",
+        Animation::new(PING_REVEAL).with_easing(ease_out_quint()),
+        |dots, delta| dots.opacity(delta),
+    )
+    .into_any_element()
+}
+
+fn dot_lift(delta: f32, index: usize) -> f32 {
+    const PULSE: f32 = 0.16;
+    let phase = (delta - index as f32 * PULSE).rem_euclid(1.);
+    if phase < PULSE {
+        (phase / PULSE * std::f32::consts::PI).sin()
+    } else {
+        0.
+    }
+}
+
+fn settle(app: &FlareVpnApp, profile_id: &str, animate: bool, element: gpui::Div) -> AnyElement {
+    if !animate || !app.ping_animating(profile_id) {
+        return element.into_any_element();
+    }
+    element
+        .relative()
+        .with_animation(
+            "ping-result",
+            Animation::new(PING_REVEAL).with_easing(ease_out_quint()),
+            |element, delta| element.opacity(delta).top(px((1. - delta) * 2.)),
+        )
+        .into_any_element()
+}
+
+fn ping_quality(ms: u64) -> (u32, &'static str) {
+    if ms <= 300 {
+        (PING_GOOD, "icons/ping-good.svg")
+    } else if ms <= 800 {
+        (PING_MEDIUM, "icons/ping-medium.svg")
+    } else {
+        (PING_BAD, "icons/ping-bad.svg")
+    }
+}
+
+fn ping_icon(path: &'static str, color: u32) -> impl IntoElement {
+    svg()
+        .path(path)
+        .size(px(12.))
+        .flex_none()
+        .text_color(rgb(color))
 }

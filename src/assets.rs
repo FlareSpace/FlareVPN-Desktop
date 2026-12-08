@@ -25,6 +25,9 @@ const ASSETS: &[(&str, &[u8])] = &[
     asset!("icons/management.svg"),
     asset!("icons/personalization.svg"),
     asset!("icons/ping.svg"),
+    asset!("icons/ping-good.svg"),
+    asset!("icons/ping-medium.svg"),
+    asset!("icons/ping-bad.svg"),
     asset!("icons/routing.svg"),
     asset!("icons/subscriptions.svg"),
     asset!("icons/zap.svg"),
@@ -32,11 +35,15 @@ const ASSETS: &[(&str, &[u8])] = &[
     asset!("obsidian/capsule-lit-compact.svg"),
     asset!("obsidian/capsule-lit.svg"),
     asset!("obsidian/capsule.svg"),
+    asset!("obsidian/chart.svg"),
     asset!("obsidian/chev.svg"),
+    asset!("obsidian/chev-right.svg"),
     asset!("obsidian/chrome.svg"),
     asset!("obsidian/clipboard.svg"),
     asset!("obsidian/clock.svg"),
     asset!("obsidian/close.svg"),
+    asset!("obsidian/copy.svg"),
+    asset!("obsidian/devices.svg"),
     asset!("obsidian/disc-idle.svg"),
     asset!("obsidian/disc-lit.svg"),
     asset!("obsidian/disc-pending.svg"),
@@ -45,7 +52,10 @@ const ASSETS: &[(&str, &[u8])] = &[
     asset!("obsidian/facets.svg"),
     asset!("obsidian/gauge.svg"),
     asset!("obsidian/info.svg"),
+    asset!("obsidian/key.svg"),
+    asset!("obsidian/link.svg"),
     asset!("obsidian/log.svg"),
+    asset!("obsidian/logout.svg"),
     asset!("obsidian/logo.svg"),
     asset!("obsidian/maximize.svg"),
     asset!("obsidian/minimize.svg"),
@@ -53,15 +63,19 @@ const ASSETS: &[(&str, &[u8])] = &[
     asset!("obsidian/plug.svg"),
     asset!("obsidian/plus.svg"),
     asset!("obsidian/power.svg"),
+    asset!("obsidian/qr.svg"),
     asset!("obsidian/reflection.svg"),
     asset!("obsidian/refresh.svg"),
     asset!("obsidian/restore.svg"),
     asset!("obsidian/route.svg"),
     asset!("obsidian/search.svg"),
     asset!("obsidian/settings.svg"),
+    asset!("obsidian/spark.svg"),
     asset!("obsidian/telegram.svg"),
     asset!("obsidian/tunnel.svg"),
     asset!("obsidian/upload.svg"),
+    asset!("obsidian/user.svg"),
+    asset!("obsidian/wallet.svg"),
 ];
 
 impl AssetSource for Assets {
@@ -69,7 +83,13 @@ impl AssetSource for Assets {
         Ok(ASSETS
             .iter()
             .find(|(name, _)| *name == path)
-            .map(|(_, bytes)| Cow::Borrowed(*bytes)))
+            .map(|(_, bytes)| {
+                if path.starts_with("obsidian/") {
+                    Cow::Owned(crate::theme::recolor_svg(bytes))
+                } else {
+                    Cow::Borrowed(*bytes)
+                }
+            }))
     }
 
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {

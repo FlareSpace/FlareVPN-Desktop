@@ -247,7 +247,7 @@ pub fn toggle_switch(
     cx: &mut Context<FlareVpnApp>,
 ) -> AnyElement {
     let track_color = if on {
-        colors::ACCENT
+        colors::accent()
     } else {
         colors::TOGGLE_OFF
     };
@@ -337,7 +337,7 @@ pub fn dropdown_trigger(
         .text_color(rgb(colors::TEXT_PRIMARY))
         .whitespace_nowrap()
         .cursor(CursorStyle::PointingHand)
-        .when(open, |element| element.border_color(rgb(colors::ACCENT)))
+        .when(open, |element| element.border_color(rgb(colors::accent())))
         .hover(|style| style.bg(rgb(colors::BG_BUTTON_HOVER)))
         .on_click(cx.listener(move |app, event: &ClickEvent, window, cx| {
             on_open(app, event, window, cx);
@@ -385,7 +385,7 @@ pub fn dropdown_menu_item(
         .text_size(px(13.0))
         .line_height(px(16.0))
         .text_color(rgb(if selected {
-            colors::ACCENT
+            colors::accent()
         } else {
             colors::TEXT_PRIMARY
         }))
@@ -400,7 +400,7 @@ pub fn dropdown_menu_item(
                 svg()
                     .path("icons/check.svg")
                     .size(px(14.0))
-                    .text_color(rgb(colors::ACCENT)),
+                    .text_color(rgb(colors::accent())),
             )
         })
         .into_any_element()
@@ -448,12 +448,59 @@ pub fn dropdown_overlay(
         .into_any_element()
 }
 
+#[derive(Clone, Copy)]
+enum SliderPaint {
+    Accent,
+    Hue,
+    Saturation,
+    Lightness,
+}
+
 pub fn slider(
     app: &mut FlareVpnApp,
     key: &'static str,
     value: i64,
     min: i64,
     max: i64,
+    cx: &mut Context<FlareVpnApp>,
+) -> AnyElement {
+    slider_impl(app, key, value, min, max, SliderPaint::Accent, cx)
+}
+
+pub fn hue_slider(
+    app: &mut FlareVpnApp,
+    key: &'static str,
+    value: i64,
+    cx: &mut Context<FlareVpnApp>,
+) -> AnyElement {
+    slider_impl(app, key, value, 0, 359, SliderPaint::Hue, cx)
+}
+
+pub fn saturation_slider(
+    app: &mut FlareVpnApp,
+    key: &'static str,
+    value: i64,
+    cx: &mut Context<FlareVpnApp>,
+) -> AnyElement {
+    slider_impl(app, key, value, 0, 100, SliderPaint::Saturation, cx)
+}
+
+pub fn lightness_slider(
+    app: &mut FlareVpnApp,
+    key: &'static str,
+    value: i64,
+    cx: &mut Context<FlareVpnApp>,
+) -> AnyElement {
+    slider_impl(app, key, value, 0, 100, SliderPaint::Lightness, cx)
+}
+
+fn slider_impl(
+    app: &mut FlareVpnApp,
+    key: &'static str,
+    value: i64,
+    min: i64,
+    max: i64,
+    paint: SliderPaint,
     cx: &mut Context<FlareVpnApp>,
 ) -> AnyElement {
     let bounds = app.slider_track_cell(key);
@@ -493,17 +540,69 @@ pub fn slider(
                     let center =
                         (track_bounds.size.width - thumb_radius * 2.) * fraction + thumb_radius;
                     let origin = track_bounds.origin;
-                    window.paint_quad(quad(
-                        Bounds::new(
-                            origin + gpui::point(px(0.), px((SLIDER_HIT_H - SLIDER_TRACK_H) / 2.)),
-                            gpui::size(center, px(SLIDER_TRACK_H)),
-                        ),
-                        Corners::all(px(SLIDER_TRACK_H / 2.)),
-                        gpui::rgb(colors::ACCENT),
-                        gpui::Edges::default(),
-                        gpui::transparent_black(),
-                        gpui::BorderStyle::default(),
-                    ));
+                    let track_top = (SLIDER_HIT_H - SLIDER_TRACK_H) / 2.;
+                    let track_height = px(SLIDER_TRACK_H);
+
+                    match paint {
+                        SliderPaint::Accent => {
+                            window.paint_quad(quad(
+                                Bounds::new(
+                                    origin + gpui::point(px(0.), px(track_top)),
+                                    gpui::size(center, track_height),
+                                ),
+                                Corners::all(px(SLIDER_TRACK_H / 2.)),
+                                gpui::rgb(colors::accent()),
+                                gpui::Edges::default(),
+                                gpui::transparent_black(),
+                                gpui::BorderStyle::default(),
+                            ));
+                        }
+                        SliderPaint::Hue | SliderPaint::Saturation | SliderPaint::Lightness => {
+                            let (hue, saturation, lightness) = colors::rgb_to_hsl(colors::accent());
+                            // gpui stores hue as a fraction of a full turn, not degrees.
+                            let hue = hue / 360.;
+                            let radius = px(SLIDER_TRACK_H / 2.);
+                            const SEGMENTS: usize = 96;
+                            let segment_width = track_bounds.size.width / SEGMENTS as f32;
+                            for index in 0..SEGMENTS {
+                                let position = (index as f32 + 0.5) / SEGMENTS as f32;
+                                let color = match paint {
+                                    SliderPaint::Hue => gpui::hsla(position, 0.62, 0.62, 1.),
+                                    SliderPaint::Saturation => {
+                                        gpui::hsla(hue, position, lightness, 1.)
+                                    }
+                                    SliderPaint::Lightness => {
+                                        gpui::hsla(hue, saturation, position, 1.)
+                                    }
+                                    SliderPaint::Accent => unreachable!(),
+                                };
+                                let left = index as f32 * segment_width;
+                                let width = if index + 1 == SEGMENTS {
+                                    track_bounds.size.width - left
+                                } else {
+                                    segment_width + px(1.)
+                                };
+                                let first = index == 0;
+                                let last = index + 1 == SEGMENTS;
+                                window.paint_quad(quad(
+                                    Bounds::new(
+                                        origin + gpui::point(left, px(track_top)),
+                                        gpui::size(width, track_height),
+                                    ),
+                                    Corners {
+                                        top_left: if first { radius } else { px(0.) },
+                                        top_right: if last { radius } else { px(0.) },
+                                        bottom_right: if last { radius } else { px(0.) },
+                                        bottom_left: if first { radius } else { px(0.) },
+                                    },
+                                    color,
+                                    gpui::Edges::default(),
+                                    gpui::transparent_black(),
+                                    gpui::BorderStyle::default(),
+                                ));
+                            }
+                        }
+                    }
 
                     window.paint_quad(quad(
                         Bounds::new(
@@ -574,7 +673,7 @@ pub fn input_frame(
         .bg(rgb(colors::BG_PRIMARY))
         .border_1()
         .border_color(if focused {
-            rgb(colors::ACCENT).into()
+            rgb(colors::accent()).into()
         } else {
             colors::BORDER
         })

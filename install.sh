@@ -120,7 +120,7 @@ install_portable() {
 
     for core in "$prefix"/app/usr/bin/sing-box-*; do
         if [ -f "$core" ] && have setcap; then
-            $SUDO setcap 'cap_net_admin,cap_net_raw+ep' "$core" || true
+            $SUDO setcap 'cap_net_admin,cap_net_raw,cap_sys_ptrace,cap_dac_read_search+ep' "$core" || true
         fi
     done
 

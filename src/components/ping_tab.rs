@@ -142,9 +142,9 @@ fn ping_type_card(
         .cursor(CursorStyle::PointingHand)
         .when(selected, |element| {
             element
-                .bg(gpui::rgba(0xc9896326))
+                .bg(gpui::rgba(colors::accent_alpha(0x26)))
                 .border_1()
-                .border_color(rgb(colors::ACCENT))
+                .border_color(rgb(colors::accent()))
         })
         .when(!selected, |element| {
             element
@@ -163,7 +163,7 @@ fn ping_type_card(
             }
         }))
         .child(svg().path(icon).size(px(22.0)).text_color(rgb(if selected {
-            colors::ACCENT
+            colors::accent()
         } else {
             colors::TEXT_SECONDARY
         })))

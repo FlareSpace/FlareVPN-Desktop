@@ -14,12 +14,12 @@ anyhow = "1"
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 futures = "0.3"
-# gpui-kit 0.9 pins the current framework snapshot `gpui-pre 0.3.11` and
-# re-exports it under the `gpui` lib name, so the imports below stay
-# `use gpui::...`. The official crates.io `gpui` 0.2.2 is no longer updated.
-gpui = { package = "gpui-pre", version = "=0.3.11" }
-gpui-base = "0.9.0"
-gpui-kit = "0.9.0"
+# gpui-kit pins the exact framework snapshot `gpui-pre` and re-exports it
+# under the `gpui` lib name, so the imports below stay `use gpui::...`.
+# The official crates.io `gpui` 0.2.2 is no longer updated.
+gpui = { package = "gpui-pre", version = "=0.3.16" }
+gpui-base = "0.13.0"
+gpui-kit = "0.13.0"
 reqwest = { package = "zed-reqwest", version = "=0.12.15-zed", default-features = false, features = [
     "charset",
     "http2",
@@ -35,12 +35,10 @@ sys-locale = "0.3"
 tokio = { version = "1", features = ["rt-multi-thread"] }
 url = "2"
 uuid = { version = "1", features = ["v4"] }
-# `xattr 0.2.3` (pulled in by gpui's HTTP client) still references
-# `libc::ENOATTR`, which was removed in libc 0.2.191. Keep libc on the last
-# compatible release until that transitive dependency is updated.
-libc = "=0.2.186"
+libc = "0.2"
 regex = "1"
 hex = "0.4"
+qrcode = { version = "0.15", default-features = false, features = ["svg"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ksni = { version = "0.3", features = ["blocking"] }
@@ -51,6 +49,10 @@ tray-icon = { version = "0.24", default-features = false }
 image = { version = "0.25", default-features = false, features = ["png"] }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
 raw-window-handle = "0.6"
@@ -58,7 +60,7 @@ raw-window-handle = "0.6"
 # Unit tests build a standalone executor (TestDispatcher) for the HTTP
 # timeout race in `fetch_subscription`.
 [dev-dependencies]
-gpui = { package = "gpui-pre", version = "=0.3.11", features = ["test-support"] }
+gpui = { package = "gpui-pre", version = "=0.3.16", features = ["test-support"] }
 
 # GPUI is very expensive to build in debug mode. Optimizing dependencies (and
 # doing a light optimization pass on the app itself) keeps the UI responsive

@@ -4,7 +4,7 @@ use crate::app::{FlareVpnApp, Tab};
 use crate::i18n::Translations;
 use crate::theme as colors;
 
-use super::obsidian::{button, gradient, EMBER};
+use super::obsidian::{button, gradient};
 
 const GROUPS: &[&[Tab]] = &[
     &[Tab::Basic, Tab::Advanced, Tab::Routing],
@@ -116,14 +116,16 @@ fn back_button(
         .text_size(px(12.5))
         .line_height(px(16.))
         .text_color(rgb(colors::TEXT_SECONDARY))
-        .hover(|style| style.bg(rgba(0xffffff0b)).text_color(rgb(EMBER)))
+        .hover(|style| style.bg(rgba(0xffffff0b)).text_color(rgb(colors::accent())))
         .on_click(cx.listener(|app, _, window, cx| app.close_settings(window, cx)))
         .child(
             svg()
                 .path("icons/arrow-left.svg")
                 .size(px(15.))
                 .text_color(rgb(colors::TEXT_SECONDARY))
-                .group_hover("settings-back", |style| style.text_color(rgb(EMBER))),
+                .group_hover("settings-back", |style| {
+                    style.text_color(rgb(colors::accent()))
+                }),
         )
         .child(t.back_to_profiles)
         .when(!compact, |row| row.child(div().flex_1()))
@@ -150,7 +152,7 @@ fn nav_item(
 ) -> impl IntoElement {
     let selected = tab == active;
     let color = if selected {
-        EMBER
+        colors::accent()
     } else {
         colors::TEXT_SECONDARY
     };
@@ -165,9 +167,13 @@ fn nav_item(
         .px(px(9.))
         .rounded(px(7.))
         .border_1()
-        .border_color(rgba(if selected { 0xe9a68040 } else { 0x00000000 }))
+        .border_color(rgba(if selected {
+            colors::accent_alpha(0x40)
+        } else {
+            0x00000000
+        }))
         .text_color(rgb(if selected {
-            0xf9ddc9
+            colors::accent()
         } else {
             colors::TEXT_PRIMARY
         }))
@@ -178,7 +184,11 @@ fn nav_item(
             gpui::Toggled::False
         })
         .when(selected, |row| {
-            row.bg(gradient(110., 0x41312dff, 0x31272cff))
+            row.bg(gradient(
+                110.,
+                colors::accent_alpha(0x2e),
+                colors::accent_alpha(0x12),
+            ))
         })
         .when(!selected, |row| {
             row.hover(|style| style.bg(rgba(0xffffff0b)))

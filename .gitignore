@@ -1,10 +1,9 @@
 /target
 /dist
-/scratch
-/sing-box-flare
 *.log
 *.local
 .DS_Store
 .idea
 .vscode
-**/profiles.db
+node_modules
+/backend/profiles.db

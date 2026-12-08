@@ -1,6 +1,7 @@
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use futures::channel::mpsc::UnboundedReceiver;
@@ -8,22 +9,24 @@ use futures::StreamExt as _;
 
 use gpui::{
     div, ease_out_quint, prelude::*, px, rgb, size, Animation, AnimationExt as _, AnyElement, App,
-    Bounds, ClickEvent, Context, Entity, FocusHandle, IntoElement, Pixels, Point, Render,
-    ScrollHandle, SharedString, TextAlign, Window, WindowBackgroundAppearance, WindowBounds,
-    WindowDecorations, WindowOptions,
+    Bounds, ClickEvent, ClipboardItem, Context, Entity, FocusHandle, Image, ImageSource,
+    IntoElement, PathPromptOptions, Pixels, Point, Render, ScrollHandle, SharedString, TextAlign,
+    Window, WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowOptions,
 };
-use gpui_base::input::InputState;
+use gpui_base::input::{EditorState, InputEvent, InputState};
 
 use crate::components::{
-    advanced_view, basic_dialog, basic_view, home_view, language_view, ping_tab_view,
-    placeholder_view, subscriptions_tab_view,
+    advanced_view, basic_dialog, basic_view, home_view, language_view, management_view,
+    personalization_view, ping_tab_view, placeholder_view, subscriptions_tab_view,
 };
 use crate::i18n::{Language, Translations};
+use crate::json_highlight;
 use crate::model::{self, ParsedSubscription, Profile, Subscription, VIRTUAL_SOURCE};
 use crate::ping::{self, PingOutcome};
 use crate::processes::ProcessInfo;
 use crate::settings::{self, AppSettings, ModifierKey, PingDisplayStyle, PingType};
 use crate::theme as colors;
+use crate::traffic::{self, TrafficApi};
 use crate::tunnel::{self, Tunnel};
 
 pub const SETTINGS_EXIT_MS: u64 = 200;
@@ -37,6 +40,12 @@ const TOAST_LIMIT: usize = 4;
 const TOAST_DEFAULT_SECONDS: f32 = 4.;
 /// Profiles rendered per subscription before the "show more" row appears.
 pub const PROFILE_PAGE: usize = 200;
+/// TCP/ICMP pings run on a fixed set of worker threads; a subscription can
+/// hold hundreds of profiles and one thread per profile starves the process.
+const PING_WORKERS: usize = 12;
+/// Ping results settle in bursts, so repaints are flushed on a timer instead
+/// of once per result.
+const PING_FLUSH_INTERVAL: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VpnStatus {
@@ -130,6 +139,11 @@ pub struct FlareVpnApp {
     pub expand_started: HashMap<String, Instant>,
     pub selected_profile: Option<String>,
     pub ping_results: HashMap<String, PingState>,
+    /// When each profile's last ping settled; the result reveal animation is
+    /// only attached within a short window so remounts never replay it.
+    pub ping_settled: HashMap<String, Instant>,
+    /// A ping-repaint flush is already scheduled on the timer.
+    ping_flush_pending: bool,
     pub importing: bool,
     pub refreshing: HashSet<String>,
     pub toasts: Vec<Toast>,
@@ -137,6 +151,11 @@ pub struct FlareVpnApp {
     sub_menu_transition: Option<(Instant, f32)>,
     sub_menu_closing: Option<SubMenu>,
     sub_menu_close_token: u64,
+    pub profile_menu: Option<ProfileMenu>,
+    profile_menu_transition: Option<(Instant, f32)>,
+    profile_menu_closing: Option<ProfileMenu>,
+    profile_menu_close_token: u64,
+    qr_images: HashMap<String, Arc<Image>>,
 
     pub settings_open: bool,
     pub settings_closing: bool,
@@ -147,6 +166,7 @@ pub struct FlareVpnApp {
     app_menu_transition: Option<(Instant, f32)>,
     mode_menu_transition: Option<(Instant, f32)>,
     add_menu_transition: Option<(Instant, f32)>,
+    pub profile_editor: Option<ProfileEditor>,
     pub home_dialog: Option<HomeDialog>,
     pub home_dialog_closing: bool,
     home_dialog_opened_at: Option<Instant>,
@@ -159,7 +179,17 @@ pub struct FlareVpnApp {
     pub profile_pages: HashMap<String, usize>,
     pub journal: Vec<String>,
     pub connected_at: Option<Instant>,
+    pub download_speed: u64,
+    pub upload_speed: u64,
     tunnel: Option<Tunnel>,
+    tunnel_session: u64,
+    reload_gen: u64,
+    active_mode: TunnelMode,
+    blocker: Option<Tunnel>,
+    blocker_gen: u64,
+    reconnect_attempt: u32,
+    reconnect_gen: u64,
+    launched_hidden: bool,
     pub previous_selection: Option<(String, Instant)>,
 
     /// Persisted client settings (Advanced / Ping / Subscriptions tabs).
@@ -196,6 +226,7 @@ pub struct FlareVpnApp {
     pub status_anim_gen: u64,
     toast_id: u64,
     tray: Option<crate::tray::TrayHandle>,
+    pub mgmt: crate::management::ManagementState,
     window_bounds: Option<Bounds<Pixels>>,
 }
 
@@ -230,6 +261,12 @@ pub struct SubMenu {
     pub origin: Point<Pixels>,
 }
 
+#[derive(Clone, Debug)]
+pub struct ProfileMenu {
+    pub profile_id: String,
+    pub origin: Point<Pixels>,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum HomeMenu {
     Add,
@@ -241,8 +278,17 @@ pub enum HomeMenu {
 pub enum HomeDialog {
     Import,
     Edit(String),
+    QrCode(String),
     About,
     Journal,
+}
+
+pub struct ProfileEditor {
+    pub profile_id: String,
+    pub editor: Entity<EditorState>,
+    pub error: Option<SharedString>,
+    pub saved: bool,
+    _changes: gpui::Subscription,
 }
 
 /// Which dropdown menu of the settings screens is open. Values double as
@@ -350,11 +396,14 @@ impl FlareVpnApp {
     pub fn new(cx: &mut Context<Self>) -> Self {
         cx.on_app_quit(|app, _| {
             app.subscription_store.flush();
-            app.tunnel.take();
+            if let Some(tunnel) = app.tunnel.take() {
+                tunnel.shutdown();
+            }
             std::future::ready(())
         })
         .detach();
         Self::start_auto_update_loop(cx);
+        Self::start_management_loop(cx);
         let fonts = cx.text_system().all_font_names();
         let font_family = ["Inter", "Segoe UI Variable", "Segoe UI", "Noto Sans"]
             .into_iter()
@@ -362,6 +411,7 @@ impl FlareVpnApp {
             .unwrap_or("sans-serif");
         let subscriptions = model::load_subscriptions();
         let mut settings = settings::load();
+        colors::set_accent(settings.accent_color);
         let subscription_store = model::SubscriptionStore::new(cx.background_executor().clone());
         let language = Language::resolve(&settings.language);
         let first = subscriptions
@@ -402,6 +452,8 @@ impl FlareVpnApp {
             expand_started: HashMap::new(),
             selected_profile,
             ping_results: HashMap::new(),
+            ping_settled: HashMap::new(),
+            ping_flush_pending: false,
             importing: false,
             refreshing: HashSet::new(),
             toasts: Vec::new(),
@@ -409,6 +461,11 @@ impl FlareVpnApp {
             sub_menu_transition: None,
             sub_menu_closing: None,
             sub_menu_close_token: 0,
+            profile_menu: None,
+            profile_menu_transition: None,
+            profile_menu_closing: None,
+            profile_menu_close_token: 0,
+            qr_images: HashMap::new(),
             settings_open: false,
             settings_closing: false,
             settings_exit_started: None,
@@ -418,6 +475,7 @@ impl FlareVpnApp {
             app_menu_transition: None,
             mode_menu_transition: None,
             add_menu_transition: None,
+            profile_editor: None,
             home_dialog: None,
             home_dialog_closing: false,
             home_dialog_opened_at: None,
@@ -430,7 +488,17 @@ impl FlareVpnApp {
             profile_pages: HashMap::new(),
             journal: Vec::new(),
             connected_at: None,
+            download_speed: 0,
+            upload_speed: 0,
             tunnel: None,
+            tunnel_session: 0,
+            reload_gen: 0,
+            active_mode: TunnelMode::Tun,
+            blocker: None,
+            blocker_gen: 0,
+            reconnect_attempt: 0,
+            reconnect_gen: 0,
+            launched_hidden: false,
             previous_selection: None,
             settings,
             settings_menu: None,
@@ -456,6 +524,7 @@ impl FlareVpnApp {
             status_anim_gen: 0,
             toast_id: 0,
             tray: None,
+            mgmt: crate::management::ManagementState::new(),
             window_bounds: None,
         }
     }
@@ -538,11 +607,11 @@ impl FlareVpnApp {
         };
 
         let app = root.clone();
-        let _ = cx.open_window(options, move |window, cx| {
+        cx.open_window(options, move |window, cx| {
             window.set_window_title("Flare VPN 2.0 Obsidian");
             window.on_window_should_close(cx, move |window: &mut Window, cx: &mut App| {
                 if !app.read(cx).settings.close_to_tray {
-                    cx.quit();
+                    app.update(cx, |app, cx| app.quit(cx));
                     return true;
                 }
                 app.update(cx, |app, _| app.window_bounds = Some(window.bounds()));
@@ -553,7 +622,8 @@ impl FlareVpnApp {
                 false
             });
             root
-        });
+        })
+        .detach_and_log_err(cx);
         cx.activate(true);
     }
 
@@ -567,7 +637,13 @@ impl FlareVpnApp {
     }
 
     pub fn quit(&mut self, cx: &mut Context<Self>) {
-        self.tunnel.take();
+        if let Some(blocker) = self.blocker.take() {
+            blocker.shutdown();
+        }
+        if let Some(tunnel) = self.tunnel.take() {
+            tunnel.shutdown();
+        }
+        crate::system_proxy::restore();
         cx.quit();
     }
 
@@ -596,6 +672,18 @@ impl FlareVpnApp {
         self.language.strings()
     }
 
+    fn start_management_loop(cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_secs(10))
+                .await;
+            if this.update(cx, |app, cx| app.mgmt_tick(cx)).is_err() {
+                break;
+            }
+        })
+        .detach();
+    }
+
     fn set_status(&mut self, status: VpnStatus, cx: &mut Context<Self>) {
         if self.status == status {
             return;
@@ -615,6 +703,10 @@ impl FlareVpnApp {
         self.status_changed_at = Instant::now();
         self.status_anim_gen = self.status_anim_gen.wrapping_add(1);
         self.connected_at = (status == VpnStatus::Connected).then(Instant::now);
+        if status != VpnStatus::Connected {
+            self.download_speed = 0;
+            self.upload_speed = 0;
+        }
         if let Some(tray) = &self.tray {
             tray.set_connected(status != VpnStatus::Disconnected);
         }
@@ -625,22 +717,75 @@ impl FlareVpnApp {
     pub fn toggle_connection(&mut self, cx: &mut Context<Self>) {
         match self.status {
             VpnStatus::Connecting | VpnStatus::Connected => {
+                let has_tunnel = self.tunnel.is_some();
                 if let Some(tunnel) = &self.tunnel {
                     tunnel.stop();
                 }
-                self.set_status(VpnStatus::Disconnecting, cx);
+                self.reconnect_gen = self.reconnect_gen.wrapping_add(1);
+                self.reconnect_attempt = 0;
+                if has_tunnel {
+                    self.set_status(VpnStatus::Disconnecting, cx);
+                } else {
+                    self.set_status(VpnStatus::Disconnected, cx);
+                }
                 return;
             }
             VpnStatus::Disconnecting => return,
             VpnStatus::Disconnected => {}
         }
+        self.reconnect_attempt = 0;
+        let _ = self.connect(cx);
+    }
+
+    pub fn set_launched_hidden(&mut self, hidden: bool) {
+        self.launched_hidden = hidden;
+    }
+
+    pub fn connect_on_launch(&mut self, cx: &mut Context<Self>) {
+        if self.selected_profile.is_some() {
+            self.reconnect_attempt = 0;
+            let _ = self.connect(cx);
+        }
+    }
+
+    fn connect(&mut self, cx: &mut Context<Self>) -> bool {
+        self.reconnect_gen = self.reconnect_gen.wrapping_add(1);
+        if let Some(blocker) = self.blocker.take() {
+            let gen = self.reconnect_gen;
+            self.set_status(VpnStatus::Connecting, cx);
+            cx.spawn(async move |this, cx| {
+                blocker.shutdown_async().await;
+                let _ = this.update(cx, |app, cx| {
+                    if app.reconnect_gen != gen || app.status != VpnStatus::Connecting {
+                        return;
+                    }
+                    if !app.launch_session(cx) {
+                        app.set_status(VpnStatus::Disconnected, cx);
+                    }
+                });
+            })
+            .detach();
+            return true;
+        }
+        self.launch_session(cx)
+    }
+
+    fn launch_session(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(profile) = self
             .selected_profile
             .as_deref()
             .and_then(|id| self.find_profile(id))
+            .cloned()
         else {
-            return;
+            return false;
         };
+        if self.tunnel_mode != TunnelMode::Proxy {
+            crate::system_proxy::restore();
+        }
+        #[cfg(windows)]
+        if self.tunnel_mode != TunnelMode::Proxy && !crate::elevation::is_elevated() {
+            return self.relaunch_elevated(cx);
+        }
         let chain = self
             .settings
             .chain_profile_ids
@@ -649,6 +794,10 @@ impl FlareVpnApp {
             .filter(|hop| hop.id != profile.id)
             .cloned()
             .collect();
+        if self.tunnel_mode == TunnelMode::Proxy {
+            let _ = crate::system_proxy::capture();
+        }
+        self.active_mode = self.tunnel_mode;
         let (tunnel, mut events) = match Tunnel::start(
             profile.clone(),
             chain,
@@ -658,9 +807,18 @@ impl FlareVpnApp {
             Ok(session) => session,
             Err(error) => {
                 self.show_toast(ToastKind::Error, error.to_string(), cx);
-                return;
+                if self.tunnel_mode == TunnelMode::Proxy {
+                    crate::system_proxy::restore();
+                }
+                if self.reconnect_attempt > 0 {
+                    self.schedule_reconnect(cx);
+                }
+                return false;
             }
         };
+        self.reload_gen = self.reload_gen.wrapping_add(1);
+        self.tunnel_session = self.tunnel_session.wrapping_add(1);
+        let session = self.tunnel_session;
         self.tunnel = Some(tunnel);
         self.set_status(VpnStatus::Connecting, cx);
         let transition = self.status_anim_gen;
@@ -669,21 +827,34 @@ impl FlareVpnApp {
             while let Some(event) = events.next().await {
                 let next = this
                     .update(cx, |app, cx| {
+                        if app.tunnel_session != session {
+                            return None;
+                        }
                         let stopping = app.status == VpnStatus::Disconnecting
                             && app.status_anim_gen == generation.wrapping_add(1);
                         if app.status_anim_gen != generation && !stopping {
                             return None;
                         }
                         match event {
-                            tunnel::Event::Started if stopping => Some(generation),
-                            tunnel::Event::Started => {
+                            tunnel::Event::Started(_) if stopping => Some(generation),
+                            tunnel::Event::Started(traffic) => {
+                                app.reconnect_attempt = 0;
                                 app.set_status(VpnStatus::Connected, cx);
+                                if let Some(api) = traffic {
+                                    app.watch_traffic(api, session, cx);
+                                }
                                 Some(app.status_anim_gen)
                             }
                             tunnel::Event::Exited(error) => {
                                 app.set_status(VpnStatus::Disconnected, cx);
-                                if let Some(error) = error.filter(|_| !stopping) {
-                                    app.show_toast(ToastKind::Error, error, cx);
+                                if stopping {
+                                    app.reconnect_attempt = 0;
+                                    app.release_network_state();
+                                } else {
+                                    if let Some(error) = error {
+                                        app.show_toast(ToastKind::Error, error, cx);
+                                    }
+                                    app.handle_unexpected_exit(cx);
                                 }
                                 None
                             }
@@ -700,6 +871,9 @@ impl FlareVpnApp {
             cx.background_executor().timer(Duration::from_secs(1)).await;
             let active = this
                 .update(cx, |app, cx| {
+                    if app.tunnel_session != session {
+                        return false;
+                    }
                     if app.status_anim_gen == transition {
                         return true;
                     }
@@ -717,6 +891,176 @@ impl FlareVpnApp {
             }
         })
         .detach();
+        true
+    }
+
+    fn handle_unexpected_exit(&mut self, cx: &mut Context<Self>) {
+        if self.settings.auto_reconnect {
+            if self.settings.kill_switch {
+                self.start_blocker(cx);
+            }
+            self.schedule_reconnect(cx);
+        } else {
+            self.reconnect_attempt = 0;
+            self.release_network_state();
+        }
+    }
+
+    fn schedule_reconnect(&mut self, cx: &mut Context<Self>) {
+        const DELAYS: [u64; 8] = [1, 2, 3, 5, 8, 13, 21, 30];
+        let attempt = self.reconnect_attempt as usize;
+        if attempt >= DELAYS.len() {
+            self.reconnect_attempt = 0;
+            self.release_network_state();
+            let message = self.strings().common.reconnect_failed.to_string();
+            self.show_toast(ToastKind::Warning, message, cx);
+            return;
+        }
+        self.reconnect_attempt += 1;
+        let delay = DELAYS[attempt];
+        let gen = self.reconnect_gen;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_secs(delay))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.reconnect_gen != gen || app.status != VpnStatus::Disconnected {
+                    return;
+                }
+                let _ = app.connect(cx);
+            });
+        })
+        .detach();
+    }
+
+    fn start_blocker(&mut self, cx: &mut Context<Self>) {
+        if self.blocker.is_some() {
+            return;
+        }
+        self.blocker_gen = self.blocker_gen.wrapping_add(1);
+        let gen = self.blocker_gen;
+        match Tunnel::start_blocker(self.active_mode, self.settings.clone()) {
+            Ok((tunnel, mut events)) => {
+                self.blocker = Some(tunnel);
+                cx.spawn(async move |this, cx| {
+                    while let Some(event) = events.next().await {
+                        let tunnel::Event::Exited(error) = event else {
+                            continue;
+                        };
+                        let _ = this.update(cx, |app, cx| {
+                            if app.blocker_gen == gen {
+                                app.blocker = None;
+                            }
+                            if let Some(error) = error {
+                                app.record_event(format!("kill switch: {error}"));
+                                cx.notify();
+                            }
+                        });
+                        break;
+                    }
+                })
+                .detach();
+            }
+            Err(error) => self.show_toast(ToastKind::Warning, error.to_string(), cx),
+        }
+    }
+
+    fn release_network_state(&mut self) {
+        self.blocker_gen = self.blocker_gen.wrapping_add(1);
+        if let Some(blocker) = self.blocker.take() {
+            blocker.shutdown();
+        }
+        crate::system_proxy::restore();
+    }
+
+    #[cfg(windows)]
+    fn relaunch_elevated(&mut self, cx: &mut Context<Self>) -> bool {
+        if let Some(blocker) = self.blocker.take() {
+            blocker.shutdown();
+        }
+        crate::system_proxy::restore();
+        let args = if self.launched_hidden {
+            "--hidden --elevated-connect"
+        } else {
+            "--elevated-connect"
+        };
+        crate::instance::release();
+        match crate::elevation::relaunch(args) {
+            Ok(()) => {
+                cx.quit();
+                true
+            }
+            Err(error) => {
+                crate::instance::acquire();
+                self.show_toast(ToastKind::Error, error.to_string(), cx);
+                false
+            }
+        }
+    }
+
+    fn watch_traffic(&mut self, api: TrafficApi, session: u64, cx: &mut Context<Self>) {
+        let client = cx.http_client();
+        let executor = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let mut previous: Option<(u64, u64, Instant)> = None;
+            loop {
+                executor.timer(Duration::from_secs(1)).await;
+                let sample = traffic::totals(client.clone(), &api).await;
+                let now = Instant::now();
+                let speeds = match (sample, previous) {
+                    (Some((download, upload)), Some((old_download, old_upload, at))) => {
+                        let elapsed = now.duration_since(at).as_secs_f64().max(0.001);
+                        let download = download.saturating_sub(old_download) as f64 / elapsed;
+                        let upload = upload.saturating_sub(old_upload) as f64 / elapsed;
+                        Some((download as u64, upload as u64))
+                    }
+                    _ => None,
+                };
+                if let Some((download, upload)) = sample {
+                    previous = Some((download, upload, now));
+                }
+                let active = this
+                    .update(cx, |app, cx| {
+                        if app.tunnel_session != session || app.status != VpnStatus::Connected {
+                            return false;
+                        }
+                        if let Some((download, upload)) = speeds {
+                            app.download_speed = download;
+                            app.upload_speed = upload;
+                            cx.notify();
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !active {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn hot_reload(&mut self, cx: &mut Context<Self>, token: u64) {
+        self.tunnel_session = self.tunnel_session.wrapping_add(1);
+        let tunnel = self.tunnel.take();
+        self.set_status(VpnStatus::Disconnecting, cx);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(250))
+                .await;
+            if let Some(tunnel) = tunnel {
+                tunnel.shutdown_async().await;
+            }
+            let _ = this.update(cx, |app, cx| {
+                if app.reload_gen != token {
+                    return;
+                }
+                if !app.connect(cx) {
+                    app.set_status(VpnStatus::Disconnected, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn set_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
@@ -726,12 +1070,14 @@ impl FlareVpnApp {
             self.settings_scroll.set_offset(gpui::point(px(0.), px(0.)));
             self.active_tab = tab;
             self.settings_tab_gen = self.settings_tab_gen.wrapping_add(1);
+            self.mgmt_on_tab(tab, cx);
             cx.notify();
         }
     }
 
     pub fn toggle_home_menu(&mut self, menu: HomeMenu, cx: &mut Context<Self>) {
         self.close_sub_menu(cx);
+        self.close_profile_menu(cx);
         self.set_home_menu((self.home_menu != Some(menu)).then_some(menu));
         cx.notify();
     }
@@ -739,6 +1085,7 @@ impl FlareVpnApp {
     pub fn close_home_menus(&mut self, cx: &mut Context<Self>) {
         self.set_home_menu(None);
         self.set_sub_menu(None, cx);
+        self.set_profile_menu(None, cx);
     }
 
     fn set_home_menu(&mut self, menu: Option<HomeMenu>) {
@@ -858,6 +1205,7 @@ impl FlareVpnApp {
         self.home_dialog_closing = false;
         self.home_dialog_opened_at = None;
         self.home_dialog_close_started = None;
+        self.qr_images.clear();
         cx.notify();
     }
 
@@ -873,6 +1221,146 @@ impl FlareVpnApp {
             return 0.;
         };
         (started.elapsed().as_secs_f32() / (DIALOG_EXIT_MS as f32 / 1000.)).min(1.)
+    }
+
+    pub fn open_profile_editor(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let doh = self.settings.remote_dns_doh;
+        let Some(text) = self
+            .find_profile(id)
+            .map(|profile| profile_editor_text(profile, doh))
+        else {
+            return;
+        };
+
+        self.close_home_menus(cx);
+        let editor = cx.new(|cx| {
+            let mut state = EditorState::new(window, cx)
+                .language(json_highlight::JSON_LANGUAGE)
+                .line_number(true)
+                .folding(false)
+                .soft_wrap(false)
+                .default_value(text);
+            state.set_editor_style(profile_editor_style());
+            state.set_editor_paddings(gpui::Edges {
+                top: px(10.),
+                right: px(12.),
+                bottom: px(10.),
+                left: px(6.),
+            });
+            state.set_highlighter_factory(json_highlight::highlighter_factory(), cx);
+            state
+        });
+        let changes = cx.subscribe_in(&editor, window, |app, _, event, _, cx| {
+            if matches!(event, InputEvent::Change) {
+                if let Some(editor) = &mut app.profile_editor {
+                    editor.error = None;
+                    editor.saved = false;
+                }
+                cx.notify();
+            }
+        });
+
+        self.profile_editor = Some(ProfileEditor {
+            profile_id: id.to_owned(),
+            editor: editor.clone(),
+            error: None,
+            saved: false,
+            _changes: changes,
+        });
+        editor.update(cx, |state, cx| state.focus(window, cx));
+        cx.notify();
+    }
+
+    pub fn close_profile_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.profile_editor.take().is_some() {
+            self.home_focus.focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub fn save_profile_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = &self.profile_editor else {
+            return;
+        };
+        let text = editor.editor.read(cx).value().to_string();
+        let profile_id = editor.profile_id.clone();
+
+        let Some((subscription_index, profile_index)) = self
+            .subscriptions
+            .iter()
+            .enumerate()
+            .find_map(|(sub, subscription)| {
+                subscription
+                    .profiles
+                    .iter()
+                    .position(|profile| profile.id == profile_id)
+                    .map(|profile| (sub, profile))
+            })
+        else {
+            if let Some(editor) = &mut self.profile_editor {
+                editor.error = Some("Profile not found".into());
+                editor.saved = false;
+            }
+            cx.notify();
+            return;
+        };
+
+        let doh = self.settings.remote_dns_doh;
+        let strings = *self.strings();
+        let existing = self.subscriptions[subscription_index].profiles[profile_index].clone();
+        let parsed = parse_profile_editor(&text, &existing);
+        let (name, parsed) = match parsed {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                if let Some(editor) = &mut self.profile_editor {
+                    editor.error = Some(format!("{}: {error}", strings.json_invalid).into());
+                    editor.saved = false;
+                }
+                self.focus_profile_editor(window, cx);
+                return;
+            }
+        };
+        if name.is_empty() {
+            if let Some(editor) = &mut self.profile_editor {
+                editor.error =
+                    Some(format!("{}: {}", strings.json_invalid, strings.json_required).into());
+                editor.saved = false;
+            }
+            self.focus_profile_editor(window, cx);
+            return;
+        }
+
+        let unchanged_config = tunnel::profile_config(&existing, doh)
+            .ok()
+            .and_then(|config| serde_json::to_string_pretty(&config).ok())
+            .is_some_and(|config| config == parsed.config_json);
+        let updated = if unchanged_config {
+            let mut updated = existing;
+            updated.name = name;
+            updated
+        } else {
+            self.ping_results.remove(&profile_id);
+            self.ping_settled.remove(&profile_id);
+            parsed
+        };
+
+        self.subscriptions[subscription_index].profiles[profile_index] = updated;
+        self.subscription_store.save(&self.subscriptions);
+
+        if let Some(editor) = &mut self.profile_editor {
+            editor.error = None;
+            editor.saved = true;
+        }
+        self.focus_profile_editor(window, cx);
+        self.show_toast(ToastKind::Success, strings.json_saved.to_owned(), cx);
+    }
+
+    fn focus_profile_editor(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(editor) = &self.profile_editor {
+            editor
+                .editor
+                .update(cx, |state, cx| state.focus(window, cx));
+        }
     }
 
     pub fn open_split_dialog(
@@ -1233,6 +1721,7 @@ impl FlareVpnApp {
 
     pub fn open_sub_menu(&mut self, id: &str, origin: Point<Pixels>, cx: &mut Context<Self>) {
         self.set_home_menu(None);
+        self.close_profile_menu(cx);
         if self
             .sub_menu
             .as_ref()
@@ -1312,6 +1801,131 @@ impl FlareVpnApp {
         }
     }
 
+    pub fn open_profile_menu(&mut self, id: &str, origin: Point<Pixels>, cx: &mut Context<Self>) {
+        self.set_home_menu(None);
+        self.close_sub_menu(cx);
+        if self
+            .profile_menu
+            .as_ref()
+            .is_some_and(|menu| menu.profile_id == id)
+        {
+            self.close_profile_menu(cx);
+            return;
+        }
+        self.set_profile_menu(
+            Some(ProfileMenu {
+                profile_id: id.to_string(),
+                origin,
+            }),
+            cx,
+        );
+    }
+
+    pub fn close_profile_menu(&mut self, cx: &mut Context<Self>) {
+        if self.profile_menu.is_some() {
+            self.set_profile_menu(None, cx);
+        }
+    }
+
+    fn set_profile_menu(&mut self, menu: Option<ProfileMenu>, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        if menu.is_some() != self.profile_menu.is_some() {
+            self.profile_menu_transition = Some((now, self.profile_menu_progress(now)));
+        }
+        match menu {
+            Some(menu) => {
+                self.profile_menu = Some(menu);
+                self.profile_menu_closing = None;
+            }
+            None => {
+                if let Some(menu) = self.profile_menu.take() {
+                    self.profile_menu_closing = Some(menu);
+                    self.schedule_profile_menu_cleanup(cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn schedule_profile_menu_cleanup(&mut self, cx: &mut Context<Self>) {
+        self.profile_menu_close_token = self.profile_menu_close_token.wrapping_add(1);
+        let token = self.profile_menu_close_token;
+        let timer = cx
+            .background_executor()
+            .timer(Duration::from_millis(SUBMENU_EXIT_MS));
+        cx.spawn(async move |this, cx| {
+            timer.await;
+            let _ = this.update(cx, |app, cx| {
+                if app.profile_menu_close_token == token && app.profile_menu.is_none() {
+                    app.profile_menu_closing = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn visible_profile_menu(&self) -> Option<&ProfileMenu> {
+        self.profile_menu
+            .as_ref()
+            .or(self.profile_menu_closing.as_ref())
+    }
+
+    pub fn profile_menu_progress(&self, now: Instant) -> f32 {
+        let open = self.profile_menu.is_some();
+        let Some((started, from)) = self.profile_menu_transition else {
+            return if open { 1. } else { 0. };
+        };
+        let duration = if open { 0.24 } else { SUBMENU_EXIT_SECS };
+        let elapsed = now.saturating_duration_since(started).as_secs_f32() / duration;
+        if open {
+            (from + elapsed).min(1.)
+        } else {
+            (from - elapsed).max(0.)
+        }
+    }
+
+    pub fn profile_link(&self, id: &str) -> Option<String> {
+        self.find_profile(id).and_then(crate::share::profile_share_link)
+    }
+
+    pub fn copy_profile_link(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.close_profile_menu(cx);
+        let Some(link) = self.profile_link(id) else {
+            let message = self.strings().home.operation_failed.to_string();
+            self.show_toast(ToastKind::Error, message, cx);
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(link));
+        let message = self.strings().home.link_copied.to_string();
+        self.show_toast(ToastKind::Success, message, cx);
+    }
+
+    pub fn open_profile_qr(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_profile_menu(cx);
+        let Some(link) = self.profile_link(id) else {
+            let message = self.strings().home.operation_failed.to_string();
+            self.show_toast(ToastKind::Error, message, cx);
+            return;
+        };
+        let Some(image) = crate::share::qr_image(&link) else {
+            let message = self.strings().home.operation_failed.to_string();
+            self.show_toast(ToastKind::Error, message, cx);
+            return;
+        };
+        self.qr_images.insert(id.to_string(), image);
+        self.open_home_dialog(HomeDialog::QrCode(id.to_string()), window, cx);
+    }
+
+    pub fn qr_image(&self, id: &str) -> Option<Arc<Image>> {
+        self.qr_images.get(id).cloned()
+    }
+
     pub fn toggle_subscription(&mut self, id: &str, cx: &mut Context<Self>) {
         if !self
             .input("profile_search")
@@ -1351,7 +1965,11 @@ impl FlareVpnApp {
             return;
         }
 
-        self.set_status(VpnStatus::Disconnected, cx);
+        let reloading = self.status == VpnStatus::Disconnecting && self.tunnel.is_none();
+        let running = matches!(self.status, VpnStatus::Connecting | VpnStatus::Connected);
+        if !running && !reloading {
+            self.set_status(VpnStatus::Disconnected, cx);
+        }
         if let Some(index) = self.chain_position(id) {
             self.settings.chain_profile_ids.remove(index);
         }
@@ -1361,7 +1979,13 @@ impl FlareVpnApp {
             .map(|id| (id, Instant::now()));
         self.settings.selected_profile_id = Some(id.to_owned());
         settings::save(&self.settings);
-        cx.notify();
+        if running {
+            self.reload_gen = self.reload_gen.wrapping_add(1);
+            let token = self.reload_gen;
+            self.hot_reload(cx, token);
+        } else if !reloading {
+            cx.notify();
+        }
     }
 
     pub fn chain_position(&self, id: &str) -> Option<usize> {
@@ -1583,6 +2207,8 @@ impl FlareVpnApp {
                     .collect();
                 self.ping_results
                     .retain(|id, _| valid_profiles.contains(id.as_str()));
+                self.ping_settled
+                    .retain(|id, _| valid_profiles.contains(id.as_str()));
                 self.reconcile_selection(cx);
                 self.subscription_store.save(&self.subscriptions);
 
@@ -1623,6 +2249,8 @@ impl FlareVpnApp {
         self.expand_gens.remove(&id);
         self.expand_started.remove(&id);
         self.ping_results
+            .retain(|profile_id, _| !profile_ids.contains(profile_id));
+        self.ping_settled
             .retain(|profile_id, _| !profile_ids.contains(profile_id));
         self.reconcile_selection(cx);
         self.subscription_store.save(&self.subscriptions);
@@ -1687,34 +2315,36 @@ impl FlareVpnApp {
         }
 
         let wanted: HashSet<&str> = ids.iter().map(String::as_str).collect();
-        let profiles: Vec<Profile> = self
-            .subscriptions
-            .iter()
-            .flat_map(|subscription| subscription.profiles.iter())
-            .filter(|profile| {
-                wanted.contains(profile.id.as_str())
-                    && !matches!(self.ping_results.get(&profile.id), Some(PingState::Loading))
-            })
-            .cloned()
-            .collect();
-
-        if profiles.is_empty() {
-            return;
-        }
-
-        for profile in &profiles {
-            self.ping_results
-                .insert(profile.id.clone(), PingState::Loading);
-        }
-        cx.notify();
-
         let ping_type = self.settings.ping_type;
         let timeout = Duration::from_secs(self.settings.ping_timeout.max(1) as u64);
-        let test_url = self.settings.ping_test_url.clone();
-        let settings = self.settings.clone();
-        let executor = cx.background_executor().clone();
 
         if ping_type == PingType::Proxy {
+            let profiles: Vec<Profile> = self
+                .subscriptions
+                .iter()
+                .flat_map(|subscription| subscription.profiles.iter())
+                .filter(|profile| {
+                    wanted.contains(profile.id.as_str())
+                        && !matches!(self.ping_results.get(&profile.id), Some(PingState::Loading))
+                })
+                .cloned()
+                .collect();
+
+            if profiles.is_empty() {
+                return;
+            }
+
+            for profile in &profiles {
+                self.ping_settled.remove(&profile.id);
+                self.ping_results
+                    .insert(profile.id.clone(), PingState::Loading);
+            }
+            cx.notify();
+
+            let test_url = self.settings.ping_test_url.clone();
+            let settings = self.settings.clone();
+            let executor = cx.background_executor().clone();
+
             cx.spawn(async move |this, cx| {
                 let mut results = futures::stream::iter(profiles)
                     .map(|profile| {
@@ -1743,34 +2373,88 @@ impl FlareVpnApp {
             return;
         }
 
-        for profile in profiles {
-            let id = profile.id.clone();
-            let host = profile.server.clone();
-            let port = profile.port;
+        let targets: Vec<(String, String, u16)> = self
+            .subscriptions
+            .iter()
+            .flat_map(|subscription| subscription.profiles.iter())
+            .filter(|profile| {
+                wanted.contains(profile.id.as_str())
+                    && !matches!(self.ping_results.get(&profile.id), Some(PingState::Loading))
+            })
+            .map(|profile| (profile.id.clone(), profile.server.clone(), profile.port))
+            .collect();
 
-            let (sender, receiver) = futures::channel::oneshot::channel();
-            std::thread::spawn(move || {
+        if targets.is_empty() {
+            return;
+        }
+
+        for (id, _, _) in &targets {
+            self.ping_settled.remove(id);
+            self.ping_results.insert(id.clone(), PingState::Loading);
+        }
+        cx.notify();
+
+        let workers = targets.len().min(PING_WORKERS);
+        let queue = Arc::new(Mutex::new(VecDeque::from(targets)));
+        let (sender, mut receiver) = futures::channel::mpsc::unbounded();
+
+        for _ in 0..workers {
+            let queue = queue.clone();
+            let sender = sender.clone();
+            std::thread::spawn(move || loop {
+                let next = queue.lock().expect("ping queue").pop_front();
+                let Some((id, host, port)) = next else {
+                    break;
+                };
                 let outcome = if ping_type == PingType::Icmp {
                     ping::icmp_ping(&host, timeout)
                 } else {
                     ping::tcp_ping(&host, port, timeout)
                 };
-                let _ = sender.send(outcome);
+                if sender.unbounded_send((id, outcome)).is_err() {
+                    break;
+                }
             });
-
-            cx.spawn(async move |this, cx| {
-                let outcome = receiver.await.unwrap_or(PingOutcome::Failed);
-                let _ = this.update(cx, |app, cx| app.finish_ping(id, outcome, cx));
-            })
-            .detach();
         }
+        drop(sender);
+
+        cx.spawn(async move |this, cx| {
+            while let Some((id, outcome)) = receiver.next().await {
+                if this
+                    .update(cx, |app, cx| app.finish_ping(id, outcome, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     fn finish_ping(&mut self, id: String, outcome: PingOutcome, cx: &mut Context<Self>) {
         if self.find_profile(&id).is_some() {
+            self.ping_settled.insert(id.clone(), Instant::now());
             self.ping_results.insert(id, PingState::Done(outcome));
-            cx.notify();
+            self.schedule_ping_flush(cx);
         }
+    }
+
+    /// Ping results settle in bursts; repainting once per result re-lays out
+    /// every visible profile row hundreds of times, so they are coalesced into
+    /// a fixed low-rate flush.
+    fn schedule_ping_flush(&mut self, cx: &mut Context<Self>) {
+        if self.ping_flush_pending {
+            return;
+        }
+        self.ping_flush_pending = true;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(PING_FLUSH_INTERVAL).await;
+            let _ = this.update(cx, |app, cx| {
+                app.ping_flush_pending = false;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn show_toast(
@@ -1875,6 +2559,10 @@ impl FlareVpnApp {
             "send_os" => self.settings.send_os,
             "send_model" => self.settings.send_model,
             "close_to_tray" => self.settings.close_to_tray,
+            "autostart" => self.settings.autostart,
+            "auto_connect" => self.settings.auto_connect,
+            "auto_reconnect" => self.settings.auto_reconnect,
+            "kill_switch" => self.settings.kill_switch,
             "expand_subscriptions_on_start" => self.settings.expand_subscriptions_on_start,
             _ => false,
         }
@@ -1953,6 +2641,37 @@ impl FlareVpnApp {
                 self.settings.close_to_tray = value;
                 true
             }
+            "autostart" => {
+                if let Err(error) = crate::autostart::apply(value) {
+                    self.show_toast(ToastKind::Error, error.to_string(), cx);
+                    false
+                } else {
+                    self.settings.autostart = value;
+                    true
+                }
+            }
+            "auto_connect" => {
+                self.settings.auto_connect = value;
+                true
+            }
+            "auto_reconnect" => {
+                self.settings.auto_reconnect = value;
+                if !value {
+                    self.reconnect_gen = self.reconnect_gen.wrapping_add(1);
+                    self.reconnect_attempt = 0;
+                    if self.blocker.is_some() {
+                        self.release_network_state();
+                    }
+                }
+                true
+            }
+            "kill_switch" => {
+                self.settings.kill_switch = value;
+                if !value && self.blocker.is_some() {
+                    self.release_network_state();
+                }
+                true
+            }
             "expand_subscriptions_on_start" => {
                 self.settings.expand_subscriptions_on_start = value;
                 true
@@ -1985,6 +2704,13 @@ impl FlareVpnApp {
             "auto_update_interval" => self.settings.auto_update_interval,
             "update_timeout" => self.settings.update_timeout,
             "ping_timeout" => self.settings.ping_timeout,
+            "accent_hue" => colors::rgb_to_hsl(self.settings.accent_color).0.round() as i64,
+            "accent_saturation" => {
+                (colors::rgb_to_hsl(self.settings.accent_color).1 * 100.).round() as i64
+            }
+            "accent_lightness" => {
+                (colors::rgb_to_hsl(self.settings.accent_color).2 * 100.).round() as i64
+            }
             _ => 0,
         }
     }
@@ -2016,10 +2742,94 @@ impl FlareVpnApp {
                 self.settings.ping_timeout = value;
                 true
             }
+            "accent_hue" | "accent_saturation" | "accent_lightness" => {
+                let (hue, saturation, lightness) = colors::rgb_to_hsl(self.settings.accent_color);
+                let (hue, saturation, lightness) = match key {
+                    "accent_hue" => (value as f32, saturation, lightness),
+                    "accent_saturation" => (hue, value as f32 / 100., lightness),
+                    _ => (hue, saturation, value as f32 / 100.),
+                };
+                self.settings.accent_color = colors::hsl_to_rgb(hue, saturation, lightness);
+                self.settings.accent_custom = true;
+                colors::set_accent(self.settings.accent_color);
+                Self::refresh_theme_assets(cx);
+                true
+            }
             _ => false,
         };
 
         if changed {
+            settings::save(&self.settings);
+            cx.notify();
+        }
+    }
+
+    const THEMED_ARTWORK: [&'static str; 8] = [
+        "obsidian/capsule-compact.svg",
+        "obsidian/capsule-lit-compact.svg",
+        "obsidian/capsule-lit.svg",
+        "obsidian/capsule.svg",
+        "obsidian/disc-idle.svg",
+        "obsidian/disc-lit.svg",
+        "obsidian/disc-pending.svg",
+        "obsidian/reflection.svg",
+    ];
+
+    fn refresh_theme_assets(cx: &mut Context<Self>) {
+        for path in Self::THEMED_ARTWORK {
+            ImageSource::from(path).remove_asset(cx);
+        }
+    }
+
+    pub fn select_accent_preset(&mut self, color: u32, cx: &mut Context<Self>) {
+        if self.settings.accent_color == color && !self.settings.accent_custom {
+            return;
+        }
+        self.settings.accent_color = color;
+        self.settings.accent_custom = false;
+        colors::set_accent(color);
+        Self::refresh_theme_assets(cx);
+        settings::save(&self.settings);
+        cx.notify();
+    }
+
+    pub fn select_custom_accent(&mut self, cx: &mut Context<Self>) {
+        if self.settings.accent_custom {
+            return;
+        }
+        self.settings.accent_custom = true;
+        settings::save(&self.settings);
+        cx.notify();
+    }
+
+    pub fn pick_background_image(&mut self, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: None,
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = receiver.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let Some(path) = path.to_str().map(str::to_string) else {
+                return;
+            };
+            let _ = this.update(cx, |app, cx| {
+                app.settings.background_image = Some(path);
+                settings::save(&app.settings);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn clear_background_image(&mut self, cx: &mut Context<Self>) {
+        if self.settings.background_image.take().is_some() {
             settings::save(&self.settings);
             cx.notify();
         }
@@ -2081,6 +2891,12 @@ impl FlareVpnApp {
         self.expand_started
             .get(key)
             .is_some_and(|started| started.elapsed() < std::time::Duration::from_millis(300))
+    }
+
+    pub fn ping_animating(&self, id: &str) -> bool {
+        self.ping_settled
+            .get(id)
+            .is_some_and(|settled| settled.elapsed() < std::time::Duration::from_millis(300))
     }
 
     pub fn open_settings_menu(
@@ -2593,7 +3409,12 @@ impl FlareVpnApp {
         self.slider_apply_position(key, min, max, bounds, position, cx);
     }
 
-    pub fn slider_moved(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+    pub fn slider_moved(&mut self, event: &gpui::MouseMoveEvent, cx: &mut Context<Self>) {
+        if event.pressed_button != Some(gpui::MouseButton::Left) {
+            self.slider_released(cx);
+            return;
+        }
+
         let Some(drag) = self
             .slider_drag
             .as_ref()
@@ -2605,7 +3426,7 @@ impl FlareVpnApp {
 
         // Clone the handle so the map borrow ends before the state update.
         if let Some(bounds) = self.slider_tracks.get(key).cloned() {
-            self.slider_apply_position(key, min, max, &bounds, position, cx);
+            self.slider_apply_position(key, min, max, &bounds, event.position, cx);
         }
     }
 
@@ -2651,7 +3472,7 @@ impl FlareVpnApp {
                 .occlude()
                 .cursor(gpui::CursorStyle::PointingHand)
                 .on_mouse_move(cx.listener(|app, event: &gpui::MouseMoveEvent, _, cx| {
-                    app.slider_moved(event.position, cx);
+                    app.slider_moved(event, cx);
                 }))
                 .on_mouse_up(
                     gpui::MouseButton::Left,
@@ -2664,7 +3485,7 @@ impl FlareVpnApp {
     /// Every settings input, created up front on the first frame. The inputs
     /// are tiny; creating them eagerly keeps the tab render paths free of
     /// window plumbing.
-    const INPUT_KEYS: [&'static str; 15] = [
+    const INPUT_KEYS: [&'static str; 17] = [
         "fragmentation_timeout",
         "mux_concurrency",
         "mtu_value",
@@ -2680,6 +3501,8 @@ impl FlareVpnApp {
         "split_app_input",
         "split_domain_input",
         "split_search",
+        "mgmt_key",
+        "mgmt_rename",
     ];
 
     fn ensure_all_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2705,6 +3528,7 @@ impl FlareVpnApp {
                 "split_app_input" => self.strings().basic_tab.app_placeholder,
                 "split_domain_input" => self.strings().basic_tab.domain_placeholder,
                 "split_search" => self.strings().basic_tab.search_apps,
+                "mgmt_key" => self.strings().mgmt.key_placeholder,
                 _ => "",
             };
 
@@ -2758,6 +3582,9 @@ impl FlareVpnApp {
                         gpui_base::input::InputEvent::PressEnter { .. } => {
                             if matches!(key, "split_app_input" | "split_domain_input") {
                                 app.add_split_from_input(key, window, cx);
+                            }
+                            if key == "mgmt_key" {
+                                app.mgmt_login_with_key(cx);
                             }
                         }
                     }
@@ -3004,7 +3831,9 @@ impl FlareVpnApp {
             Tab::Ping => ping_tab_view(self, cx),
             Tab::Subscriptions => subscriptions_tab_view(self, cx),
             Tab::Advanced => advanced_view(self, cx),
+            Tab::Personalization => personalization_view(self, cx),
             Tab::Language => language_view(self, cx),
+            Tab::Management => management_view(self, cx),
             tab => placeholder_view(self, tab),
         };
 
@@ -3041,10 +3870,63 @@ fn settings_editor_style() -> gpui_base::input::InputEditorStyle {
         muted_foreground: gpui::rgb(colors::TEXT_SECONDARY).into(),
         background: gpui::transparent_black(),
         border: gpui::transparent_black(),
-        selection: gpui::rgb(colors::ACCENT).opacity(0.35).into(),
-        caret: gpui::rgb(colors::ACCENT).into(),
+        selection: gpui::rgb(colors::accent()).opacity(0.35).into(),
+        caret: gpui::rgb(colors::accent()).into(),
         ..Default::default()
     }
+}
+
+fn profile_editor_style() -> gpui_base::input::InputEditorStyle {
+    gpui_base::input::InputEditorStyle {
+        foreground: gpui::rgb(0xded9df).into(),
+        muted_foreground: gpui::rgb(0x807b84).into(),
+        background: gpui::transparent_black(),
+        border: gpui::transparent_black(),
+        selection: gpui::rgba(colors::accent_alpha(0x44)).into(),
+        caret: gpui::rgb(colors::accent()).into(),
+        editor_active_line: Some(gpui::rgba(0xffffff06).into()),
+        editor_gutter_background: Some(gpui::rgb(0x19181d).into()),
+        ..Default::default()
+    }
+}
+
+fn profile_editor_text(profile: &Profile, doh: bool) -> String {
+    let config = tunnel::profile_config(profile, doh)
+        .ok()
+        .or_else(|| serde_json::from_str::<serde_json::Value>(&profile.config_json).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+    let document = serde_json::json!({
+        "name": profile.name,
+        "config": config,
+    });
+    serde_json::to_string_pretty(&document).unwrap_or_else(|_| "{}".to_owned())
+}
+
+fn parse_profile_editor(text: &str, existing: &Profile) -> Result<(String, Profile), String> {
+    let value: serde_json::Value = serde_json::from_str(text).map_err(|error| error.to_string())?;
+    let object = value
+        .as_object()
+        .ok_or_else(|| "root must be a JSON object".to_owned())?;
+    let name = object
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    let config = object
+        .get("config")
+        .ok_or_else(|| "config is required".to_owned())?;
+    if !config.is_object() {
+        return Err("config must be a JSON object".to_owned());
+    }
+    let config_text = serde_json::to_string_pretty(config).map_err(|error| error.to_string())?;
+    let mut parsed = model::profile_from_json(&config_text)
+        .ok_or_else(|| "config must contain a profile".to_owned())?;
+    parsed.id = existing.id.clone();
+    parsed.name = name.clone();
+    parsed.uri = existing.uri.clone();
+    parsed.server_description = existing.server_description.clone();
+    Ok((name, parsed))
 }
 
 #[cfg(test)]
@@ -3062,6 +3944,217 @@ mod tests {
             app.show_more_profiles("big", cx);
             assert_eq!(app.profile_page("big"), PROFILE_PAGE * 2);
         });
+    }
+
+    #[gpui::test]
+    fn profile_editor_save_keeps_the_screen_open(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let window = cx.open_window(size(px(900.), px(640.)), |_, cx| {
+            let mut app = FlareVpnApp::new(cx);
+            app.subscriptions = vec![Subscription {
+                id: "editor-test".into(),
+                name: "Subscription".into(),
+                url_or_base64: "https://example.com".into(),
+                profiles: vec![Profile {
+                    id: "profile-test".into(),
+                    name: "Old name".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }];
+            app
+        });
+        let app = window.root(cx).unwrap();
+
+        cx.update_window(window.into(), |_, window, cx| {
+            app.update(cx, |app, cx| {
+                app.open_profile_editor("profile-test", window, cx)
+            });
+        })
+        .unwrap();
+        let editor = cx.read(|cx| {
+            app.read(cx)
+                .profile_editor
+                .as_ref()
+                .expect("editor screen is open")
+                .editor
+                .clone()
+        });
+        let edited = r#"{
+            "name": "New name",
+            "config": {
+                "outbounds": [{
+                    "type": "vless",
+                    "tag": "proxy",
+                    "server": "example.com",
+                    "server_port": 443
+                }]
+            }
+        }"#;
+
+        cx.update_window(window.into(), |_, window, cx| {
+            editor.update(cx, |state, cx| state.set_value(edited, window, cx));
+            app.update(cx, |app, cx| app.save_profile_editor(window, cx));
+        })
+        .unwrap();
+
+        cx.read(|cx| {
+            let app = app.read(cx);
+            let profile = &app.subscriptions[0].profiles[0];
+            assert!(app.profile_editor.is_some());
+            assert!(app.profile_editor.as_ref().unwrap().saved);
+            assert_eq!(profile.name, "New name");
+            assert_eq!(profile.id, "profile-test");
+            assert_eq!(profile.protocol, "vless");
+            assert_eq!(profile.server, "example.com");
+            assert_eq!(profile.port, 443);
+            assert!(profile.config_json.contains("\"type\": \"vless\""));
+        });
+
+        cx.update_window(window.into(), |_, window, cx| {
+            app.update(cx, |app, cx| app.close_profile_editor(window, cx));
+        })
+        .unwrap();
+        cx.read(|cx| assert!(app.read(cx).profile_editor.is_none()));
+    }
+
+    #[gpui::test]
+    fn profile_editor_rename_keeps_the_uri_config(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let window = cx.open_window(size(px(900.), px(640.)), |_, cx| {
+            let mut app = FlareVpnApp::new(cx);
+            let profile = model::parse_text(
+                "vless://00000000-0000-0000-0000-000000000001@example.invalid:443?type=ws&security=tls#Node",
+            )
+            .unwrap()
+            .profiles
+            .remove(0);
+            app.subscriptions = vec![Subscription {
+                id: "editor-test".into(),
+                name: "Subscription".into(),
+                url_or_base64: "https://example.com".into(),
+                profiles: vec![profile],
+                ..Default::default()
+            }];
+            app
+        });
+        let app = window.root(cx).unwrap();
+
+        let id = cx.read(|cx| app.read(cx).subscriptions[0].profiles[0].id.clone());
+        cx.update_window(window.into(), |_, window, cx| {
+            app.update(cx, |app, cx| app.open_profile_editor(&id, window, cx));
+        })
+        .unwrap();
+        let editor = cx.read(|cx| {
+            app.read(cx)
+                .profile_editor
+                .as_ref()
+                .expect("editor screen is open")
+                .editor
+                .clone()
+        });
+
+        cx.update_window(window.into(), |_, window, cx| {
+            let mut document: serde_json::Value =
+                serde_json::from_str(&editor.read(cx).value()).unwrap();
+            document["name"] = serde_json::Value::String("Renamed".into());
+            editor.update(cx, |state, cx| {
+                state.set_value(serde_json::to_string_pretty(&document).unwrap(), window, cx)
+            });
+            app.update(cx, |app, cx| app.save_profile_editor(window, cx));
+        })
+        .unwrap();
+
+        cx.read(|cx| {
+            let profile = &app.read(cx).subscriptions[0].profiles[0];
+            assert_eq!(profile.name, "Renamed");
+            assert!(profile.config_json.is_empty());
+            assert!(profile.uri.starts_with("vless://"));
+        });
+    }
+
+    #[test]
+    fn profile_editor_keeps_the_profile_metadata() {
+        let existing = Profile {
+            id: "profile-id".into(),
+            uri: "vless://node@example.com:443".into(),
+            server_description: "URI Profile".into(),
+            ..Default::default()
+        };
+        let text = r#"{
+            "name": "Profile",
+            "config": {
+                "outbounds": [{
+                    "type": "vless",
+                    "tag": "proxy",
+                    "server": "example.com",
+                    "server_port": 443
+                }]
+            }
+        }"#;
+
+        let (name, parsed) = parse_profile_editor(text, &existing).unwrap();
+
+        assert_eq!(name, "Profile");
+        assert_eq!(parsed.id, "profile-id");
+        assert_eq!(parsed.name, "Profile");
+        assert_eq!(parsed.uri, existing.uri);
+        assert_eq!(parsed.server_description, "URI Profile");
+        assert_eq!(parsed.server, "example.com");
+        assert_eq!(parsed.port, 443);
+    }
+
+    #[test]
+    fn profile_editor_shows_the_converted_config() {
+        let profile = Profile {
+            id: "uri-profile".into(),
+            name: "URI profile".into(),
+            uri: "vless://00000000-0000-0000-0000-000000000001@example.invalid:443?type=ws&security=tls#Node"
+                .into(),
+            protocol: "vless".into(),
+            server: "example.invalid".into(),
+            port: 443,
+            ..Default::default()
+        };
+
+        let text = profile_editor_text(&profile, false);
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let config = value["config"].as_object().expect("config object");
+
+        assert_eq!(value["name"], "URI profile");
+        assert!(value.get("config_json").is_none());
+        assert!(config.contains_key("log"));
+        assert!(config.contains_key("dns"));
+        assert!(config.contains_key("outbounds"));
+    }
+
+    #[test]
+    fn profile_editor_embeds_raw_json_configs() {
+        let profile = model::profile_from_json(
+            r#"{
+                "outbounds": [{
+                    "type": "trojan",
+                    "tag": "node",
+                    "server": "example.com",
+                    "server_port": 443
+                }]
+            }"#,
+        )
+        .unwrap();
+
+        let text = profile_editor_text(&profile, false);
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+
+        assert_eq!(value["name"], "node");
+        assert!(value.get("config_json").is_none());
+        assert_eq!(value["config"]["outbounds"][0]["type"], "trojan");
+        assert_eq!(value["config"]["outbounds"][0]["tag"], "node");
     }
 
     #[gpui::test]
@@ -3175,6 +4268,127 @@ mod tests {
                 app.settings.split_tunneling_domains,
                 vec!["example.com".to_string()]
             );
+        });
+    }
+
+    #[gpui::test]
+    #[gpui::test]
+    fn personalization_screen_renders_accent_and_background_controls(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let image = format!("{}/assets/icons/app.png", env!("CARGO_MANIFEST_DIR"));
+        let window = cx.open_window(size(px(900.), px(1000.)), |_, cx| {
+            let mut app = FlareVpnApp::new(cx);
+            app.settings.accent_custom = true;
+            app.settings.background_image = Some(image);
+            app
+        });
+        let app = window.root(cx).unwrap();
+        cx.update_window(window.into(), |_, window, cx| {
+            app.update(cx, |app, cx| {
+                app.open_settings(Some(Tab::Personalization), window, cx)
+            });
+        })
+        .unwrap();
+        let mut ui = VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+
+        assert!(ui.debug_bounds("accent-custom").is_some());
+        assert!(ui.debug_bounds("background-replace").is_some());
+        assert!(ui.debug_bounds("background-remove").is_some());
+    }
+
+    #[gpui::test]
+    fn management_screen_renders_auth_dashboard_and_dialogs(cx: &mut TestAppContext) {
+        use crate::management::{KeyInfo, MgmtDialog, SubInfo};
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let window = cx.open_window(size(px(1000.), px(820.)), |_, cx| FlareVpnApp::new(cx));
+        let app = window.root(cx).unwrap();
+        cx.update_window(window.into(), |_, window, cx| {
+            app.update(cx, |app, cx| app.open_settings(None, window, cx));
+        })
+        .unwrap();
+        let mut ui = VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+
+        let click = |ui: &mut VisualTestContext, selector| {
+            let position = ui.debug_bounds(selector).expect(selector).center();
+            ui.simulate_click(position, Modifiers::none());
+            ui.run_until_parked();
+        };
+        click(&mut ui, "settings-tab-Management");
+        cx.read(|cx| assert_eq!(app.read(cx).active_tab, Tab::Management));
+        assert!(ui.debug_bounds("mgmt-auth").is_some());
+        assert!(ui.debug_bounds("mgmt-dashboard").is_none());
+
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                app.settings.jwt_token = Some("test-token".into());
+                app.mgmt.loaded = true;
+                app.mgmt.info = Some(SubInfo {
+                    balance: 350,
+                    has_telegram: true,
+                    keys: Some(vec![KeyInfo {
+                        id: 7,
+                        plan: "pro".into(),
+                        status: "active".into(),
+                        expires_at: "2099-01-01T00:00:00".into(),
+                        name: Some("Test key".into()),
+                        used_traffic: Some(5_000),
+                        data_limit: Some(10_000),
+                        sub_link: Some("https://example.com/sub".into()),
+                        ..Default::default()
+                    }]),
+                });
+                cx.notify();
+            });
+        });
+        ui.run_until_parked();
+        assert!(ui.debug_bounds("mgmt-dashboard").is_some());
+        assert!(ui.debug_bounds("mgmt-key-7").is_some());
+
+        cx.update_window(window.into(), |_, window, cx| {
+            app.update(cx, |app, cx| {
+                app.mgmt_open_dialog(MgmtDialog::TopUp, window, cx)
+            });
+        })
+        .unwrap();
+        ui.run_until_parked();
+        assert!(ui.debug_bounds("mgmt-topup-panel").is_some());
+
+        cx.update(|cx| app.update(cx, |app, cx| app.mgmt_close_dialog(cx)));
+        ui.run_until_parked();
+        assert!(ui.debug_bounds("mgmt-topup-panel").is_none());
+    }
+
+    #[gpui::test]
+    fn slider_drag_ends_when_button_is_up(cx: &mut TestAppContext) {
+        cx.update(|cx| gpui_kit::init(cx));
+        let app = cx.update(|cx| cx.new(FlareVpnApp::new));
+
+        app.update(cx, |app, cx| {
+            app.slider_drag = Some(SliderDrag {
+                key: "accent_hue",
+                min: 0,
+                max: 359,
+            });
+            // A release outside the window leaves the drag open until the next
+            // move arrives without a held button.
+            app.slider_moved(
+                &gpui::MouseMoveEvent {
+                    position: point(px(10.), px(10.)),
+                    pressed_button: None,
+                    modifiers: Modifiers::none(),
+                },
+                cx,
+            );
+            assert!(app.slider_drag.is_none());
         });
     }
 

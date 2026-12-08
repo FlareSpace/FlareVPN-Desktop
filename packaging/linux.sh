@@ -50,7 +50,7 @@ for file in /usr/lib/flarevpn/sing-box-*; do
     if [ -f "$file" ]; then
         chmod 755 "$file" || true
         if command -v setcap >/dev/null 2>&1; then
-            setcap 'cap_net_admin,cap_net_raw+ep' "$file" || true
+            setcap 'cap_net_admin,cap_net_raw,cap_sys_ptrace,cap_dac_read_search+ep' "$file" || true
         fi
     fi
 done
@@ -97,7 +97,7 @@ Architecture: amd64
 Installed-Size: $size
 Maintainer: Flare Space <flarespace@users.noreply.github.com>
 Homepage: https://github.com/FlareSpace/FlareVPN-Desktop
-Depends: libc6 (>= 2.35), libxkbcommon0, libwayland-client0, libx11-6, libxcb1, libvulkan1, libfontconfig1, libfreetype6, libgl1, libegl1, libcap2-bin
+Depends: libc6 (>= 2.35), libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libx11-6, libxcb1, libxcb-render0, libxcb-shape0, libxcb-xfixes0, libvulkan1, libfontconfig1, libfreetype6, libgl1, libegl1, libdbus-1-3, libcap2-bin
 Recommends: policykit-1 | pkexec
 Description: Flare VPN desktop client
  Fast and secure VPN client built with GPUI and powered by sing-box.
@@ -124,6 +124,7 @@ License: GPL-3.0-only
 URL: https://github.com/FlareSpace/FlareVPN-Desktop
 BuildArch: x86_64
 Requires: libxkbcommon
+Requires: libxkbcommon-x11
 Requires: wayland
 Requires: libX11
 Requires: libxcb
@@ -132,6 +133,7 @@ Requires: fontconfig
 Requires: freetype
 Requires: mesa-libGL
 Requires: mesa-libEGL
+Requires: dbus-libs
 Requires: libcap
 Requires: polkit
 Source0: $app
@@ -197,6 +199,7 @@ depend = vulkan-icd-loader
 depend = fontconfig
 depend = freetype2
 depend = mesa
+depend = dbus
 depend = libcap
 depend = polkit
 PKGINFO
@@ -206,7 +209,7 @@ post_install() {
         if [ -f "$file" ]; then
             chmod 755 "$file" || true
             if command -v setcap >/dev/null 2>&1; then
-                setcap 'cap_net_admin,cap_net_raw+ep' "$file" || true
+                setcap 'cap_net_admin,cap_net_raw,cap_sys_ptrace,cap_dac_read_search+ep' "$file" || true
             fi
         fi
     done
@@ -255,10 +258,10 @@ cat > "$appdir/AppRun" <<'APPRUN'
 set -e
 here=$(dirname "$(readlink -f "$0")")
 if [ -n "${APPIMAGE:-}" ]; then
-    data=${XDG_DATA_HOME:-${HOME:-/tmp}/.local/share}
-    cache="$data/flarevpn-gpui/appimage/$(basename "$APPIMAGE")-$(stat -c '%s-%Y' "$APPIMAGE")"
+    cache_root=${XDG_CACHE_HOME:-${HOME:-/tmp}/.cache}
+    cache="$cache_root/flarevpn-obsidian/appimage/$(basename "$APPIMAGE")-$(stat -c '%s-%Y' "$APPIMAGE")"
     if [ ! -x "$cache/flarevpn-obsidian" ]; then
-        rm -rf "$data/flarevpn-gpui/appimage"
+        rm -rf "$cache_root/flarevpn-obsidian/appimage"
         mkdir -p "$cache"
         cp "$here/usr/bin/flarevpn-obsidian" "$cache/"
         cp "$here/usr/bin/"sing-box-* "$cache/"

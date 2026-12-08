@@ -35,17 +35,18 @@ The installer detects the distribution, downloads the matching release and insta
 | Fedora / RHEL / openSUSE | `flarevpn-2.0.0-1.x86_64.rpm` |
 | Arch Linux | `flarevpn-2.0.0-1-x86_64.pkg.tar.zst` |
 | Any Linux | `FlareVPN-2.0.0-x86_64.AppImage` |
-| Windows | `FlareVPN-2.0.0-windows-x64.zip` |
+| Windows installer | `FlareVPN-2.0.0-windows-x64-setup.exe` |
+| Windows portable | `FlareVPN-2.0.0-windows-x64.zip` |
 
-Download them from the [Releases](https://github.com/FlareSpace/FlareVPN-Desktop/releases) page. For the AppImage run `chmod +x FlareVPN-2.0.0-x86_64.AppImage` once after downloading.
+Download them from the [Releases](https://github.com/FlareSpace/FlareVPN-Desktop/releases) page. For the AppImage run `chmod +x FlareVPN-2.0.0-x86_64.AppImage` once after downloading. The Linux packages and the installer configure the tunnel privileges, so TUN mode starts without a password prompt.
 
 ### Windows
 
-Extract `FlareVPN-2.0.0-windows-x64.zip` and run `flarevpn-obsidian.exe`. The archive already contains the matching sing-box core. TUN mode requires running the app as administrator.
+Run `FlareVPN-2.0.0-windows-x64-setup.exe`, or extract `FlareVPN-2.0.0-windows-x64.zip` and run `flarevpn-obsidian.exe`. The archive already contains the matching sing-box core. TUN mode asks for administrator rights through the standard Windows UAC prompt.
 
 ## Build
 
-Requirements: Rust stable and the Linux development libraries listed in `.github/workflows/release.yml`.
+Requirements: Rust 1.100.1 and the Linux development libraries listed in `.github/workflows/release.yml`.
 
 ```bash
 cargo build --release --locked
@@ -73,13 +74,13 @@ The script writes the `.deb`, `.rpm`, Arch package and AppImage to `dist/`.
 - `src/` and `assets/` - Obsidian application and its embedded resources
 - `backend/src/parser/` - sing-box profile converters reused by Obsidian
 - `backend/bin/` - prebuilt sing-box cores for Linux and Windows x86-64
-- `packaging/` - Linux packaging script and desktop entry
+- `packaging/` - Linux and Windows packaging scripts
 - `install.sh` - one-command Linux installer
 - `.github/workflows/release.yml` - release pipeline
 
 ## Data
 
-Obsidian keeps settings and subscriptions in the `flarevpn-gpui` data directory, so existing installations retain their profiles. Newer builds migrate this directory to `flarevpn-obsidian` on first launch.
+Obsidian keeps settings and subscriptions in the `flarevpn-obsidian` data directory. On first launch the `flarevpn-gpui` directory from previous installations is migrated there automatically, so existing profiles are preserved.
 
 ## Telegram
 

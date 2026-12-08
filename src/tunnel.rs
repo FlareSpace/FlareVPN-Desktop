@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{IpAddr, TcpListener};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, TryRecvError};
 use std::thread::{self, JoinHandle};
@@ -15,18 +15,20 @@ use crate::app::TunnelMode;
 use crate::model::Profile;
 use crate::parser::{converter, dns, inbound, outbound, uri};
 use crate::settings::AppSettings;
+use crate::traffic::TrafficApi;
 
 const VERSION: &str = "1.14.8";
 const PROXY_PORT: u16 = 2080;
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub enum Event {
-    Started,
+    Started(Option<TrafficApi>),
     Exited(Option<String>),
 }
 
 pub struct Tunnel {
-    stop: mpsc::Sender<()>,
+    stop: Option<mpsc::Sender<()>>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -57,21 +59,37 @@ impl Tunnel {
         settings: AppSettings,
         probe_port: Option<u16>,
     ) -> Result<(Self, UnboundedReceiver<Event>)> {
+        Self::start_worker(move |cancelled, events| {
+            run(
+                &profile, &chain, mode, &settings, probe_port, cancelled, events,
+            )
+        })
+    }
+
+    pub fn start_blocker(
+        mode: TunnelMode,
+        settings: AppSettings,
+    ) -> Result<(Self, UnboundedReceiver<Event>)> {
+        Self::start_worker(move |cancelled, events| run_blocker(mode, &settings, cancelled, events))
+    }
+
+    fn start_worker<F>(job: F) -> Result<(Self, UnboundedReceiver<Event>)>
+    where
+        F: FnOnce(&mpsc::Receiver<()>, &UnboundedSender<Event>) -> Result<()> + Send + 'static,
+    {
         let (stop, cancelled) = mpsc::channel();
         let (events, receiver) = unbounded();
         let worker = thread::Builder::new()
             .name("sing-box".into())
             .spawn(move || {
-                let error = run(
-                    &profile, &chain, mode, &settings, probe_port, &cancelled, &events,
-                )
-                .err()
-                .map(|error| format!("{error:#}"));
+                let error = job(&cancelled, &events)
+                    .err()
+                    .map(|error| format!("{error:#}"));
                 let _ = events.unbounded_send(Event::Exited(error));
             })?;
         Ok((
             Self {
-                stop,
+                stop: Some(stop),
                 worker: Some(worker),
             },
             receiver,
@@ -79,16 +97,49 @@ impl Tunnel {
     }
 
     pub fn stop(&self) {
-        let _ = self.stop.send(());
+        if let Some(stop) = &self.stop {
+            let _ = stop.send(());
+        }
+    }
+
+    pub fn shutdown(self) {
+        let (done, finished) = mpsc::channel();
+        thread::spawn(move || {
+            self.stop_and_join();
+            let _ = done.send(());
+        });
+        let _ = finished.recv_timeout(SHUTDOWN_TIMEOUT + Duration::from_secs(1));
+    }
+
+    pub fn shutdown_async(self) -> impl std::future::Future<Output = ()> {
+        let (done, finished) = futures::channel::oneshot::channel();
+        thread::spawn(move || {
+            self.shutdown();
+            let _ = done.send(());
+        });
+        async move {
+            let _ = finished.await;
+        }
+    }
+
+    fn stop_and_join(mut self) {
+        self.stop();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
     }
 }
 
 impl Drop for Tunnel {
     fn drop(&mut self) {
+        let Some(worker) = self.worker.take() else {
+            return;
+        };
         self.stop();
-        if let Some(worker) = self.worker.take() {
+        // detached worker join: a blocking core handshake must not freeze the UI
+        thread::spawn(move || {
             let _ = worker.join();
-        }
+        });
     }
 }
 
@@ -674,7 +725,7 @@ fn apply_advanced_dns_settings(
     Ok(())
 }
 
-fn profile_config(profile: &Profile, doh: bool) -> Result<Value> {
+pub(crate) fn profile_config(profile: &Profile, doh: bool) -> Result<Value> {
     let source = if !profile.config_json.trim().is_empty() {
         let source: Value = serde_json::from_str(&profile.config_json)?;
         if source.get("outbounds").is_none()
@@ -809,14 +860,27 @@ fn run(
     if mode != TunnelMode::Proxy && probe_port.is_none() {
         crate::elevation::prepare_core(&binary)?;
     }
-    let version = Command::new(&binary).arg("version").output()?;
-    let expected = format!("sing-box version {VERSION}");
-    if !version.status.success()
-        || String::from_utf8_lossy(&version.stdout).lines().next() != Some(expected.as_str())
-    {
-        bail!("Expected {expected} at {}", binary.display());
-    }
+    verify_core(&binary)?;
     let mut config = configuration(profile, chain, mode, settings)?;
+    let traffic = if probe_port.is_none() {
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        let port = listener.local_addr()?.port();
+        drop(listener);
+        let api = TrafficApi {
+            port,
+            secret: uuid::Uuid::new_v4().to_string(),
+        };
+        if config["experimental"].is_null() {
+            config["experimental"] = json!({});
+        }
+        config["experimental"]["clash_api"] = json!({
+            "external_controller": format!("127.0.0.1:{}", api.port),
+            "secret": api.secret
+        });
+        Some(api)
+    } else {
+        None
+    };
     if let Some(port) = probe_port {
         let config_object = config
             .as_object_mut()
@@ -831,12 +895,72 @@ fn run(
         return Ok(());
     }
 
-    run_core(binary, &config, cancelled, events)
+    run_core(binary, &config, traffic.as_ref(), cancelled, events)
+}
+
+fn verify_core(binary: &Path) -> Result<()> {
+    let version = Command::new(binary).arg("version").output()?;
+    let expected = format!("sing-box version {VERSION}");
+    if !version.status.success()
+        || String::from_utf8_lossy(&version.stdout).lines().next() != Some(expected.as_str())
+    {
+        bail!("Expected {expected} at {}", binary.display());
+    }
+    Ok(())
+}
+
+fn run_blocker(
+    mode: TunnelMode,
+    settings: &AppSettings,
+    cancelled: &mpsc::Receiver<()>,
+    events: &UnboundedSender<Event>,
+) -> Result<()> {
+    let binary = binary()?;
+    #[cfg(target_os = "linux")]
+    if mode != TunnelMode::Proxy {
+        crate::elevation::prepare_core(&binary)?;
+    }
+    verify_core(&binary)?;
+    let config = blocker_configuration(mode, settings)?;
+    let config = serde_json::to_vec(&config)?;
+    if !matches!(cancelled.try_recv(), Err(TryRecvError::Empty)) {
+        return Ok(());
+    }
+    run_core(binary, &config, None, cancelled, events)
+}
+
+fn blocker_configuration(mode: TunnelMode, settings: &AppSettings) -> Result<Value> {
+    let mut listeners = Vec::new();
+    if mode != TunnelMode::Proxy {
+        let mut tun = inbound::create_tun_inbound(&json!({}));
+        if !settings.mtu_auto {
+            tun["mtu"] = json!(settings.mtu_value);
+        }
+        tun["stack"] = json!(settings.network_stack);
+        listeners.push(tun);
+    }
+    if mode != TunnelMode::Tun {
+        listeners.push(json!({
+            "type": "mixed", "tag": "mixed-in", "listen": "127.0.0.1",
+            "listen_port": PROXY_PORT, "set_system_proxy": mode == TunnelMode::Proxy
+        }));
+    }
+    Ok(json!({
+        "log": {"level": "error"},
+        "inbounds": listeners,
+        "outbounds": [{"type": "block", "tag": "block"}],
+        "route": {
+            "auto_detect_interface": mode != TunnelMode::Proxy,
+            "final": "block",
+            "rules": [{"action": "sniff"}]
+        }
+    }))
 }
 
 fn run_core(
     binary: PathBuf,
     config: &[u8],
+    traffic: Option<&TrafficApi>,
     cancelled: &mpsc::Receiver<()>,
     events: &UnboundedSender<Event>,
 ) -> Result<()> {
@@ -851,8 +975,32 @@ fn run_core(
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x0000_0200);
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+        // process-death signal bound to the worker thread, which outlives the child
+        unsafe {
+            command.pre_exec(|| {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
     let mut child = command.spawn().context("Could not launch sing-box")?;
-    let result = monitor(&mut child, config, cancelled, events);
+    #[cfg(windows)]
+    let job = job::Job::create();
+    #[cfg(windows)]
+    if let Some(job) = &job {
+        job.assign(&child);
+    }
+    let result = monitor(&mut child, config, traffic, cancelled, events);
     stop_child(&mut child);
     result
 }
@@ -860,6 +1008,7 @@ fn run_core(
 fn monitor(
     child: &mut Child,
     config: &[u8],
+    traffic: Option<&TrafficApi>,
     cancelled: &mpsc::Receiver<()>,
     events: &UnboundedSender<Event>,
 ) -> Result<()> {
@@ -889,7 +1038,7 @@ fn monitor(
             Ok(line) => {
                 if !started && line.contains("sing-box started") {
                     started = true;
-                    let _ = events.unbounded_send(Event::Started);
+                    let _ = events.unbounded_send(Event::Started(traffic.cloned()));
                 }
                 if line.contains("FATAL") || line.contains("ERROR") {
                     last_error = Some(line);
@@ -920,8 +1069,14 @@ fn stop_child(child: &mut Child) {
         return;
     }
     #[cfg(unix)]
-    unsafe {
-        libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+    {
+        let pid = child.id() as libc::pid_t;
+        // process-group signal, reaching any helper that may still hold the TUN device
+        unsafe {
+            if libc::kill(-pid, libc::SIGTERM) != 0 {
+                libc::kill(pid, libc::SIGTERM);
+            }
+        }
     }
     #[cfg(windows)]
     {
@@ -933,15 +1088,75 @@ fn stop_child(child: &mut Child) {
             GenerateConsoleCtrlEvent(1, child.id());
         }
     }
-    let deadline = Instant::now() + Duration::from_secs(1);
+    let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
     while Instant::now() < deadline {
         if matches!(child.try_wait(), Ok(Some(_))) {
             return;
         }
         thread::sleep(Duration::from_millis(25));
     }
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
+    }
     let _ = child.kill();
     let _ = child.wait();
+}
+
+#[cfg(windows)]
+mod job {
+    use std::ffi::c_void;
+    use std::mem::size_of;
+    use std::os::windows::io::AsRawHandle;
+
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+
+    pub struct Job(HANDLE);
+
+    impl Job {
+        pub fn create() -> Option<Self> {
+            let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+            if handle.is_null() {
+                return None;
+            }
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let assigned = unsafe {
+                SetInformationJobObject(
+                    handle,
+                    JobObjectExtendedLimitInformation,
+                    &info as *const _ as *const c_void,
+                    size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                )
+            };
+            if assigned == 0 {
+                unsafe {
+                    CloseHandle(handle);
+                }
+                return None;
+            }
+            Some(Self(handle))
+        }
+
+        pub fn assign(&self, child: &std::process::Child) {
+            unsafe {
+                AssignProcessToJobObject(self.0, child.as_raw_handle() as HANDLE);
+            }
+        }
+    }
+
+    impl Drop for Job {
+        fn drop(&mut self) {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1072,6 +1287,32 @@ mod tests {
                 "{protocol}: {}",
                 String::from_utf8_lossy(&output.stderr)
             );
+        }
+    }
+
+    #[test]
+    fn kill_switch_configuration_blocks_every_route() {
+        let settings = AppSettings::default();
+        for mode in [TunnelMode::Tun, TunnelMode::Proxy, TunnelMode::Mixed] {
+            let config = blocker_configuration(mode, &settings).unwrap();
+            assert_eq!(config["route"]["final"], "block");
+            assert!(config["outbounds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|outbound| outbound["type"] == "block"));
+            let types: Vec<_> = config["inbounds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|inbound| inbound["type"].as_str().unwrap())
+                .collect();
+            match mode {
+                TunnelMode::Tun => assert_eq!(types, vec!["tun"]),
+                TunnelMode::Proxy => assert_eq!(types, vec!["mixed"]),
+                TunnelMode::Mixed => assert_eq!(types, vec!["tun", "mixed"]),
+            }
+            check_with_core(&config, "kill switch");
         }
     }
 

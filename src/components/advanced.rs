@@ -242,11 +242,11 @@ fn custom_dns_row(app: &FlareVpnApp) -> AnyElement {
                 .px(px(8.0))
                 .py(px(3.0))
                 .rounded(px(6.0))
-                .bg(gpui::rgba(0xc9896326))
+                .bg(gpui::rgba(colors::accent_alpha(0x26)))
                 .text_size(px(10.5))
                 .line_height(px(13.0))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(colors::ACCENT))
+                .text_color(rgb(colors::accent()))
                 .max_w_full()
                 .overflow_hidden()
                 .child(div().truncate().child(badge)),
@@ -291,8 +291,8 @@ fn mtu_row(app: &mut FlareVpnApp, cx: &mut Context<FlareVpnApp>) -> AnyElement {
         .cursor(gpui::CursorStyle::PointingHand)
         .when(auto, |element| {
             element
-                .bg(gpui::rgba(0xc9896326))
-                .text_color(rgb(colors::ACCENT))
+                .bg(gpui::rgba(colors::accent_alpha(0x26)))
+                .text_color(rgb(colors::accent()))
         })
         .when(!auto, |element| {
             element

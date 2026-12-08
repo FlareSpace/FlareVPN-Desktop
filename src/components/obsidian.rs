@@ -3,8 +3,9 @@ use gpui::{
     Div, ElementId, ObjectFit, Stateful, StyledImage,
 };
 
+use crate::theme as colors;
+
 pub const TEXT: u32 = 0xf2efeb;
-pub const EMBER: u32 = 0xefb28c;
 
 pub fn glyph(name: &str, size: f32, color: u32) -> gpui::Svg {
     svg()
@@ -43,7 +44,7 @@ pub fn button(id: impl Into<ElementId>) -> Stateful<Div> {
         .focusable()
         .tab_stop(true)
         .cursor_pointer()
-        .focus_visible(|style| style.shadow(vec![shadow(0., 0., 1., 0xefb28cff)]))
+        .focus_visible(|style| style.shadow(vec![shadow(0., 0., 1., colors::accent_alpha(0xff))]))
 }
 
 pub fn icon_button(
@@ -76,7 +77,7 @@ pub fn icon_button_without_tooltip(
         .hover(move |style| {
             let style = style.bg(rgba(0xffffff0b));
             if id == "add-profile" {
-                style.border_color(rgba(0xe4aa8440))
+                style.border_color(rgba(colors::accent_alpha(0x40)))
             } else {
                 style
             }
@@ -113,7 +114,7 @@ pub fn menu_row(
         .rounded(px(5.))
         .text_size(px(12.))
         .cursor_pointer()
-        .hover(|style| style.bg(rgba(0xffffff0a)).text_color(rgb(0xffdec7)))
+        .hover(|style| style.bg(rgba(0xffffff0a)).text_color(rgb(colors::accent())))
         .child(glyph(icon, 16., 0xa9a2ab))
         .child(label.into())
 }

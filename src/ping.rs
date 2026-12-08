@@ -146,7 +146,7 @@ pub async fn proxy_ping(
         return PingOutcome::Failed;
     };
     let outcome = match futures::future::select(events.next(), executor.timer(timeout)).await {
-        Either::Left((Some(Event::Started), _)) => match ReqwestClient::through_socks(port) {
+        Either::Left((Some(Event::Started(_)), _)) => match ReqwestClient::through_socks(port) {
             Ok(client) => {
                 let remaining = timeout.saturating_sub(started.elapsed());
                 http_ping(Arc::new(client), executor.clone(), url, remaining).await

@@ -4,18 +4,21 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    canvas, div, ease_out_quint, point, prelude::*, px, rgb, rgba, Animation, AnimationExt as _,
-    AnyElement, Bounds, Context, Focusable, FontWeight, PathBuilder, Pixels, Point, SharedString,
-    Window,
+    canvas, div, ease_out_quint, img, point, prelude::*, px, rgb, rgba, Animation,
+    AnimationExt as _, AnyElement, Bounds, Context, Focusable, FontWeight, ObjectFit, PathBuilder,
+    Pixels, Point, SharedString, Window,
 };
 
 use crate::app::{FlareVpnApp, HomeMenu, VpnStatus};
 use crate::model;
+use crate::theme as colors;
 
 use super::obsidian::{
     artwork, button, glyph, gradient, icon_button_without_tooltip, shadow, TEXT,
 };
-use super::{app_menu, resize_borders, settings_screen, subscriptions, title_bar, toast};
+use super::{
+    app_menu, profile_editor, resize_borders, settings_screen, subscriptions, title_bar, toast,
+};
 
 pub fn render(
     app: &mut FlareVpnApp,
@@ -58,7 +61,10 @@ pub fn render(
         .capture_key_down(cx.listener(|app, event: &gpui::KeyDownEvent, window, cx| {
             let key = &event.keystroke;
             if key.key == "escape" {
-                if app.settings_open {
+                if app.profile_editor.is_some() {
+                    cx.stop_propagation();
+                    app.close_profile_editor(window, cx);
+                } else if app.settings_open {
                     cx.stop_propagation();
                     if app.split_dialog.is_some() {
                         app.close_split_dialog(window, cx);
@@ -82,6 +88,12 @@ pub fn render(
             {
                 cx.stop_propagation();
                 app.submit_home_dialog(window, cx);
+            } else if key.key == "s"
+                && (key.modifiers.control || key.modifiers.platform)
+                && app.profile_editor.is_some()
+            {
+                cx.stop_propagation();
+                app.save_profile_editor(window, cx);
             } else if key.key == "f"
                 && (key.modifiers.control || key.modifiers.platform)
                 && !app.settings_open
@@ -131,6 +143,18 @@ pub fn render(
                     cx,
                 )),
         )
+        .when(app.profile_editor.is_some(), |root| {
+            root.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .pt(px(title_height))
+                    .flex()
+                    .flex_col()
+                    .occlude()
+                    .child(profile_editor::render(app, compact, cx)),
+            )
+        })
         .when(app.settings_open, |root| {
             let screen = div()
                 .flex()
@@ -138,6 +162,7 @@ pub fn render(
                 .flex_1()
                 .min_h(px(0.))
                 .occlude()
+                .capture_any_mouse_up(cx.listener(|app, _, _, cx| app.slider_released(cx)))
                 .child(settings_screen::render(app, stacked, cx))
                 .child(toast::home(app, px(0.), cx))
                 .when_some(app.slider_overlay_view(cx), |root, overlay| {
@@ -233,14 +258,32 @@ fn workspace(
                     28.
                 }))
                 .pb(px(if stacked { 0. } else { 6. }))
-                .child(
-                    artwork("facets")
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .w(width)
-                        .h(landscape_height),
-                )
+                .when(app.settings.background_image.is_none(), |panel| {
+                    panel.child(
+                        artwork("facets")
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .w(width)
+                            .h(landscape_height),
+                    )
+                })
+                .when_some(app.settings.background_image.clone(), |panel, path| {
+                    panel
+                        .child(
+                            img(std::path::PathBuf::from(path))
+                                .absolute()
+                                .inset_0()
+                                .size_full()
+                                .object_fit(ObjectFit::Cover),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .bg(gradient(180., 0x0b0a0e2e, 0x0b0a0ee6)),
+                        )
+                })
                 .child(reflection)
                 .child(
                     div()
@@ -301,7 +344,11 @@ fn status_indicator(app: &FlareVpnApp, reduce_motion: bool) -> impl IntoElement 
 fn status_row(app: &FlareVpnApp, status: VpnStatus) -> gpui::Div {
     let (dot, halo, label) = match status {
         VpnStatus::Disconnected => (0x88838c, 0xffffff06, 0xc3bec3),
-        VpnStatus::Connecting | VpnStatus::Disconnecting => (0xeeb18b, 0xeeb18b17, 0xeac2a5),
+        VpnStatus::Connecting | VpnStatus::Disconnecting => (
+            colors::accent(),
+            colors::accent_alpha(0x17),
+            colors::accent(),
+        ),
         VpnStatus::Connected => (0xa9d2b7, 0xa9d2b718, 0xc3dfca),
     };
 
@@ -393,6 +440,97 @@ impl CapsuleMotion {
     }
 }
 
+const CAPSULE_SWITCH: Duration = Duration::from_millis(240);
+
+fn capsule_info(
+    app: &FlareVpnApp,
+    compact: bool,
+    connected: bool,
+    reduce_motion: bool,
+    name: SharedString,
+    subtitle: Option<SharedString>,
+) -> AnyElement {
+    let text = |name: SharedString, subtitle: Option<SharedString>, overlay: bool| {
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .when(overlay, |column| {
+                column.absolute().left_0().right_0().top_0()
+            })
+            .child(
+                div()
+                    .text_size(px(if compact { 17. } else { 20. }))
+                    .line_height(px(23.))
+                    .font_weight(FontWeight(620.))
+                    .text_color(rgb(0xf5f0ec))
+                    .truncate()
+                    .child(name),
+            )
+            .when_some(subtitle, |column, subtitle| {
+                column.child(
+                    div()
+                        .text_size(px(if compact { 10. } else { 10.5 }))
+                        .line_height(px(14.))
+                        .text_color(rgb(if connected { 0xc0ada7 } else { 0xaaa5ae }))
+                        .truncate()
+                        .child(subtitle),
+                )
+            })
+    };
+
+    let previous = app
+        .previous_selection
+        .as_ref()
+        .filter(|(_, changed)| {
+            subtitle.is_some() && !reduce_motion && changed.elapsed() < CAPSULE_SWITCH
+        })
+        .and_then(|(id, _)| app.find_profile(id));
+    let Some(previous) = previous else {
+        return text(name, subtitle, false)
+            .flex_1()
+            .min_w(px(0.))
+            .into_any_element();
+    };
+
+    let key = SharedString::from(format!(
+        "capsule-info-{}-{}",
+        previous.id,
+        app.selected_profile.as_deref().unwrap_or_default()
+    ));
+    div()
+        .relative()
+        .flex_1()
+        .min_w(px(0.))
+        .h(px(43.))
+        .overflow_hidden()
+        .child(
+            text(
+                SharedString::from(previous.name.clone()),
+                Some(SharedString::from(model::profile_display(previous))),
+                true,
+            )
+            .with_animation(
+                SharedString::from(format!("{key}-out")),
+                Animation::new(CAPSULE_SWITCH).with_easing(ease_out_quint()),
+                |element, progress| {
+                    let exit = (progress / 0.35).min(1.);
+                    element.top(px(-6. * exit)).opacity(1. - exit)
+                },
+            ),
+        )
+        .child(text(name, subtitle, true).with_animation(
+            SharedString::from(format!("{key}-in")),
+            Animation::new(CAPSULE_SWITCH).with_easing(ease_out_quint()),
+            |element, progress| {
+                let enter = ((progress - 0.30) / 0.70).max(0.);
+                let offset = 1. - enter;
+                element.top(px(7. * offset * offset)).opacity(enter)
+            },
+        ))
+        .into_any_element()
+}
+
 fn capsule(
     app: &FlareVpnApp,
     compact: bool,
@@ -455,10 +593,8 @@ fn capsule(
     };
     let icon_color = if connected {
         0x342219
-    } else if pending {
-        0xffd2af
     } else {
-        0xefbc99
+        colors::accent()
     };
     let power = div()
         .relative()
@@ -471,7 +607,7 @@ fn capsule(
         .shadow(if connected {
             vec![
                 shadow(3., 10., 0., 0x00000066),
-                shadow(0., 18., 0., 0xeea27328),
+                shadow(0., 18., 0., colors::accent_alpha(0x28)),
             ]
         } else {
             vec![shadow(3., 8., 0., 0x00000066)]
@@ -521,7 +657,11 @@ fn capsule(
                         .absolute()
                         .inset(px(1.))
                         .rounded_full()
-                        .bg(gradient(angle, 0xffd0b328, 0xffd0b300))
+                        .bg(gradient(
+                            angle,
+                            colors::accent_alpha(0x28),
+                            colors::accent_alpha(0x00),
+                        ))
                         .opacity(0.5 * intensity.clamp(0., 2.))
                 }),
             )
@@ -530,33 +670,14 @@ fn capsule(
             element.child(connection_trail(app.status_anim_gen))
         })
         .child(power)
-        .child(
-            div()
-                .flex()
-                .flex_1()
-                .min_w(px(0.))
-                .flex_col()
-                .gap(px(6.))
-                .child(
-                    div()
-                        .text_size(px(if compact { 17. } else { 20. }))
-                        .line_height(px(23.))
-                        .font_weight(FontWeight(620.))
-                        .text_color(rgb(0xf5f0ec))
-                        .truncate()
-                        .child(SharedString::from(name.to_owned())),
-                )
-                .when(profile.is_some(), |info| {
-                    info.child(
-                        div()
-                            .text_size(px(if compact { 10. } else { 10.5 }))
-                            .line_height(px(14.))
-                            .text_color(rgb(if connected { 0xc0ada7 } else { 0xaaa5ae }))
-                            .truncate()
-                            .child(subtitle),
-                    )
-                }),
-        );
+        .child(capsule_info(
+            app,
+            compact,
+            connected,
+            cx.reduce_motion(),
+            SharedString::from(name.to_owned()),
+            profile.map(|_| SharedString::from(subtitle)),
+        ));
     button("connection-capsule")
         .aria_label(action)
         .relative()
@@ -603,7 +724,10 @@ fn connection_trail(generation: u64) -> impl IntoElement {
                         let radius: f32 = f32::from(bounds.size.height) / 2.;
                         let straight = width - 2. * radius;
                         let length = 2. * straight + 2. * PI * radius;
-                        for (fraction, color) in [(0.20, 0xf2ab7b55), (0.05, 0xffddbdff)] {
+                        for (fraction, color) in [
+                            (0.20, colors::accent_alpha(0x55)),
+                            (0.05, colors::accent_alpha(0xff)),
+                        ] {
                             let mut path = PathBuilder::stroke(px(1.5));
                             for step in 0..=48 {
                                 let offset = (delta - fraction * (1. - step as f32 / 48.)) * length;
@@ -671,8 +795,18 @@ fn session(app: &FlareVpnApp, compact: bool) -> Option<AnyElement> {
         .flex()
         .children(
             [
-                ("download", t.download, "—".into(), Some(t.speed_unit)),
-                ("upload", t.upload, "—".into(), Some(t.speed_unit)),
+                (
+                    "download",
+                    t.download,
+                    crate::traffic::speed_text(app.download_speed),
+                    Some(t.speed_unit),
+                ),
+                (
+                    "upload",
+                    t.upload,
+                    crate::traffic::speed_text(app.upload_speed),
+                    Some(t.speed_unit),
+                ),
                 ("clock", t.session, clock, None),
             ]
             .into_iter()

@@ -7,8 +7,9 @@ use gpui::{
 
 use crate::app::{FlareVpnApp, HomeDialog, HomeMenu, TunnelMode};
 use crate::model::Subscription;
+use crate::theme as colors;
 
-use super::obsidian::{button, glyph, menu, menu_row, shadow, EMBER};
+use super::obsidian::{button, glyph, menu, menu_row, shadow};
 
 pub fn menus(
     app: &FlareVpnApp,
@@ -17,6 +18,9 @@ pub fn menus(
     window: &Window,
     cx: &mut Context<FlareVpnApp>,
 ) -> AnyElement {
+    if let Some(menu) = profile_menu(app, window, cx) {
+        return menu;
+    }
     let t = app.strings();
     let home = &t.home;
     if let Some(sub_menu) = app.visible_sub_menu() {
@@ -128,6 +132,73 @@ pub fn menus(
         .into_any_element()
 }
 
+fn profile_menu(
+    app: &FlareVpnApp,
+    window: &Window,
+    cx: &mut Context<FlareVpnApp>,
+) -> Option<AnyElement> {
+    let state = app.visible_profile_menu()?;
+    let profile = app.find_profile(&state.profile_id)?;
+    let open = app.profile_menu.is_some();
+    let progress = if cx.reduce_motion() {
+        if open {
+            1.
+        } else {
+            0.
+        }
+    } else {
+        app.profile_menu_progress(Instant::now())
+    };
+    if !open && progress == 0. {
+        return None;
+    }
+    if progress < 1. {
+        window.request_animation_frame();
+    }
+
+    let t = app.strings();
+    let width = 185.;
+    let height = 10. + 3. * 34.;
+    let reveal = progress * progress * (3. - 2. * progress);
+    let profile_id = profile.id.clone();
+    let edit_id = profile.id.clone();
+    let qr_id = profile.id.clone();
+    Some(
+        div()
+            .id("profile-menu")
+            .absolute()
+            .left(state.origin.x)
+            .top(state.origin.y)
+            .aria_label(t.home.profile_menu)
+            .w(px(64. + (width - 64.) * reveal))
+            .h(px(height * reveal))
+            .opacity(reveal)
+            .when(progress < 1., |clip| clip.overflow_hidden())
+            .child(
+                menu(width)
+                    .occlude()
+                    .left_0()
+                    .top_0()
+                    .child(
+                        menu_row("edit-profile", "edit", t.home.edit).on_click(cx.listener(
+                            move |app, _, window, cx| {
+                                app.open_profile_editor(&edit_id, window, cx);
+                            },
+                        )),
+                    )
+                    .child(
+                        menu_row("profile-link", "link", t.home.link).on_click(cx.listener(
+                            move |app, _, _, cx| app.copy_profile_link(&profile_id, cx),
+                        )),
+                    )
+                    .child(menu_row("profile-qr", "qr", t.home.qr_code).on_click(cx.listener(
+                        move |app, _, window, cx| app.open_profile_qr(&qr_id, window, cx),
+                    ))),
+            )
+            .into_any_element(),
+    )
+}
+
 pub fn settings_menu(
     app: &FlareVpnApp,
     window: &Window,
@@ -175,7 +246,9 @@ pub fn mode_menu(
     ] {
         panel = panel.child(
             menu_row(id, mode.icon(), label)
-                .when(mode == app.tunnel_mode, |row| row.text_color(rgb(0xeec3a4)))
+                .when(mode == app.tunnel_mode, |row| {
+                    row.text_color(rgb(colors::accent()))
+                })
                 .when(open, |row| {
                     row.on_click(cx.listener(move |app, _, _, cx| app.set_tunnel_mode(mode, cx)))
                 }),
@@ -261,6 +334,7 @@ pub fn dialog(
     let title = match dialog {
         HomeDialog::Import => home.add_manually,
         HomeDialog::Edit(_) => home.edit,
+        HomeDialog::QrCode(_) => home.qr_code,
         HomeDialog::About => t.about,
         HomeDialog::Journal => home.journal,
     };
@@ -269,11 +343,13 @@ pub fn dialog(
         .id("obsidian-dialog")
         .role(gpui::Role::Dialog)
         .aria_label(title)
+        .relative()
+        .top(px((1. - enter) * 10.))
         .w_full()
-        .max_w(px(if matches!(dialog, HomeDialog::Journal) {
-            460.
-        } else {
-            370.
+        .max_w(px(match dialog {
+            HomeDialog::Journal => 460.,
+            HomeDialog::QrCode(_) => 300.,
+            _ => 370.,
         }))
         .p(px(20.))
         .flex()
@@ -312,6 +388,22 @@ pub fn dialog(
                     panel.child(links)
                 });
             }
+        }
+        HomeDialog::QrCode(id) => {
+            panel = panel.child(
+                div()
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .p(px(10.))
+                            .rounded(px(14.))
+                            .bg(rgb(0xffffff))
+                            .when_some(app.qr_image(id), |frame, image| {
+                                frame.child(img(image).size(px(220.)).flex_none())
+                            }),
+                    ),
+            );
         }
         HomeDialog::About => {
             panel = panel
@@ -364,24 +456,37 @@ pub fn dialog(
     } else {
         t.close
     };
-    panel = panel.child(
-        div()
-            .mt(px(20.))
-            .flex()
-            .justify_end()
-            .gap(px(8.))
-            .child(
-                dialog_button("dismiss-dialog", close, submit.is_none())
-                    .on_click(cx.listener(|app, _, window, cx| app.close_home_dialog(window, cx))),
-            )
-            .when_some(submit, |actions, label| {
-                actions.child(
-                    dialog_button("submit-dialog", label, true).on_click(
-                        cx.listener(|app, _, window, cx| app.submit_home_dialog(window, cx)),
+    if matches!(dialog, HomeDialog::QrCode(_)) {
+        panel = panel.child(
+            dialog_button("dismiss-dialog", close, true)
+                .mt(px(20.))
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_click(cx.listener(|app, _, window, cx| app.close_home_dialog(window, cx))),
+        );
+    } else {
+        panel = panel.child(
+            div()
+                .mt(px(20.))
+                .flex()
+                .justify_end()
+                .gap(px(8.))
+                .child(
+                    dialog_button("dismiss-dialog", close, submit.is_none()).on_click(
+                        cx.listener(|app, _, window, cx| app.close_home_dialog(window, cx)),
                     ),
                 )
-            }),
-    );
+                .when_some(submit, |actions, label| {
+                    actions.child(
+                        dialog_button("submit-dialog", label, true).on_click(
+                            cx.listener(|app, _, window, cx| app.submit_home_dialog(window, cx)),
+                        ),
+                    )
+                }),
+        );
+    }
 
     Some(
         div()
@@ -446,10 +551,10 @@ fn support_links(
                 .px(px(12.))
                 .rounded(px(6.))
                 .border_1()
-                .border_color(rgba(0xc9957326))
-                .bg(rgba(0xc995730d))
-                .hover(|style| style.bg(rgba(0xc995731f)))
-                .active(|style| style.bg(rgba(0xc995732b)))
+                .border_color(rgba(colors::accent_alpha(0x26)))
+                .bg(rgba(colors::accent_alpha(0x0d)))
+                .hover(|style| style.bg(rgba(colors::accent_alpha(0x1f))))
+                .active(|style| style.bg(rgba(colors::accent_alpha(0x2b))))
                 .on_click(cx.listener(move |_, _, _, cx| cx.open_url(&target)))
                 .child(glyph(icon, 18., 0xf2efeb))
                 .child(div().flex_1().min_w(px(0.)).truncate().child(label)),
@@ -489,7 +594,7 @@ fn dialog_input(app: &FlareVpnApp, key: &'static str, label: &'static str) -> im
                 .border_1()
                 .bg(rgb(0x17161a))
                 .border_color(rgba(if app.input_focused(input) {
-                    0xc995735f
+                    colors::accent_alpha(0x5f)
                 } else {
                     0xffffff17
                 }))
@@ -511,11 +616,11 @@ fn dialog_button(
         .cursor_pointer()
         .when(primary, |element| {
             element
-                .bg(rgb(0xe9b38e))
-                .border_color(rgb(0xe9b38e))
+                .bg(rgb(colors::accent()))
+                .border_color(rgb(colors::accent()))
                 .text_color(rgb(0x29201c))
                 .font_weight(FontWeight::SEMIBOLD)
-                .hover(|style| style.bg(rgb(EMBER)))
+                .hover(|style| style.bg(rgb(colors::accent())))
         })
         .when(!primary, |element| {
             element

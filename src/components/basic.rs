@@ -5,7 +5,7 @@ use gpui::{
     Context, CursorStyle, FontWeight, MouseButton, SharedString,
 };
 
-use super::obsidian::{button, glyph, gradient, shadow, EMBER};
+use super::obsidian::{button, glyph, gradient, shadow};
 use super::ui;
 use crate::app::{FlareVpnApp, SettingsMenuId, SplitTab, TunnelMode};
 use crate::processes::ProcessInfo;
@@ -39,13 +39,13 @@ pub fn render(app: &mut FlareVpnApp, cx: &mut Context<FlareVpnApp>) -> AnyElemen
                         .px(px(10.0))
                         .py(px(9.0))
                         .rounded(px(8.0))
-                        .bg(rgba(0xefb28c12))
+                        .bg(rgba(colors::accent_alpha(0x12)))
                         .border_1()
-                        .border_color(rgba(0xefb28c33))
+                        .border_color(rgba(colors::accent_alpha(0x33)))
                         .text_size(px(12.0))
                         .line_height(px(16.0))
                         .text_color(rgb(colors::TEXT_SECONDARY))
-                        .child(glyph("info", 15.0, colors::ACCENT))
+                        .child(glyph("info", 15.0, colors::accent()))
                         .child(basic.split_proxy_notice),
                 )
                 .into_any_element(),
@@ -94,8 +94,36 @@ pub fn render(app: &mut FlareVpnApp, cx: &mut Context<FlareVpnApp>) -> AnyElemen
                 None,
             ),
             ui::section(
-                "",
+                basic.connection_title,
                 vec![
+                    ui::toggle_row(
+                        app,
+                        basic.autostart_title,
+                        Some(basic.autostart_desc),
+                        "autostart",
+                        cx,
+                    ),
+                    ui::toggle_row(
+                        app,
+                        basic.auto_connect_title,
+                        Some(basic.auto_connect_desc),
+                        "auto_connect",
+                        cx,
+                    ),
+                    ui::toggle_row(
+                        app,
+                        basic.auto_reconnect_title,
+                        Some(basic.auto_reconnect_desc),
+                        "auto_reconnect",
+                        cx,
+                    ),
+                    ui::toggle_row(
+                        app,
+                        basic.kill_switch_title,
+                        Some(basic.kill_switch_desc),
+                        "kill_switch",
+                        cx,
+                    ),
                     ui::toggle_row(
                         app,
                         basic.close_to_tray_title,
@@ -182,9 +210,13 @@ pub fn dialog(app: &mut FlareVpnApp, cx: &mut Context<FlareVpnApp>) -> Option<An
         .w(gpui::relative(0.5))
         .h_full()
         .rounded(px(7.0))
-        .bg(gradient(120.0, 0x45322dff, 0x33282cff))
+        .bg(gradient(
+            120.0,
+            colors::accent_alpha(0x33),
+            colors::accent_alpha(0x18),
+        ))
         .border_1()
-        .border_color(rgba(0xefb28c44));
+        .border_color(rgba(colors::accent_alpha(0x44)));
     let indicator = if app.split_tab_indicator_gen > 0 {
         let from = if apps_active { 0.5 } else { 0.0 };
         indicator
@@ -281,12 +313,12 @@ pub fn dialog(app: &mut FlareVpnApp, cx: &mut Context<FlareVpnApp>) -> Option<An
                         .rounded(px(9.0))
                         .bg(gradient(140.0, 0x3b2e2aff, 0x2b2429ff))
                         .border_1()
-                        .border_color(rgba(0xefb28c33))
+                        .border_color(rgba(colors::accent_alpha(0x33)))
                         .child(
                             svg()
                                 .path("icons/basic.svg")
                                 .size(px(17.0))
-                                .text_color(rgb(EMBER)),
+                                .text_color(rgb(colors::accent())),
                         ),
                 )
                 .child(
@@ -417,7 +449,7 @@ fn dialog_tab(
                 .text_size(px(10.5))
                 .line_height(px(13.0))
                 .text_color(rgb(if active {
-                    colors::ACCENT
+                    colors::accent()
                 } else {
                     colors::TEXT_SECONDARY
                 }))
@@ -676,9 +708,9 @@ fn process_row(
         .cursor(CursorStyle::PointingHand)
         .when(selected, |element| {
             element
-                .bg(gpui::rgba(0xefb28c18))
+                .bg(gpui::rgba(colors::accent_alpha(0x18)))
                 .border_1()
-                .border_color(rgba(0xefb28c33))
+                .border_color(rgba(colors::accent_alpha(0x33)))
         })
         .when(!selected, |element| {
             element
@@ -716,7 +748,7 @@ fn process_row(
             svg()
                 .path("icons/check.svg")
                 .size(px(15.0))
-                .text_color(rgb(colors::ACCENT))
+                .text_color(rgb(colors::accent()))
                 .into_any_element()
         } else {
             glyph("plus", 15.0, colors::TEXT_SECONDARY).into_any_element()
@@ -815,9 +847,13 @@ fn mode_block(
         .w(gpui::relative(0.5))
         .h_full()
         .rounded(px(8.0))
-        .bg(gradient(120.0, 0x45322dff, 0x33282cff))
+        .bg(gradient(
+            120.0,
+            colors::accent_alpha(0x33),
+            colors::accent_alpha(0x18),
+        ))
         .border_1()
-        .border_color(rgba(0xefb28c44));
+        .border_color(rgba(colors::accent_alpha(0x44)));
     let indicator = if gen > 0 {
         let from = if whitelist { 0.5 } else { 0.0 };
         indicator
@@ -977,10 +1013,10 @@ fn dialog_button(
         .cursor(CursorStyle::PointingHand)
         .when(primary, |element| {
             element
-                .bg(rgb(0xe9b38e))
-                .border_color(rgb(0xe9b38e))
+                .bg(rgb(colors::accent()))
+                .border_color(rgb(colors::accent()))
                 .text_color(rgb(0x29201c))
-                .hover(|style| style.bg(rgb(EMBER)))
+                .hover(|style| style.bg(rgb(colors::accent())))
         })
         .when(!primary, |element| {
             element
