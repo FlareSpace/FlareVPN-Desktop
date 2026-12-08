@@ -1,7 +1,10 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui::http_client::{AsyncBody, HttpClient, HttpRequestExt as _, RedirectPolicy, Request};
 use serde::Deserialize;
+
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug)]
 pub struct TrafficApi {
@@ -23,6 +26,7 @@ pub async fn totals(client: Arc<dyn HttpClient>, api: &TrafficApi) -> Option<(u6
         .uri(format!("http://127.0.0.1:{}/connections", api.port))
         .header("Authorization", format!("Bearer {}", api.secret))
         .follow_redirects(RedirectPolicy::NoFollow)
+        .timeout(REQUEST_TIMEOUT)
         .body(AsyncBody::empty())
         .ok()?;
     let response = client.send(request).await.ok()?;
