@@ -200,9 +200,8 @@ jobs:
             install.ps1
           body: |
             # Changelog
-            - Added routing settings
-            - Improved kill switch
-            - Various bug fixes
+            - Fixed installation on Fedora and openSUSE
+            - Various fixes and improvements
 
   installer:
     name: Installer ${{ matrix.distro }}
