@@ -584,7 +584,7 @@ pub fn convert_v2ray_to_singbox(xray: &mut Value, is_doh_enabled: bool) -> Resul
     }
 
     let mut sb_route = Map::new();
-    sb_route.insert("auto_detect_interface".to_string(), json!(false));
+    sb_route.insert("auto_detect_interface".to_string(), json!(true));
     sb_route.insert("final".to_string(), json!(primary_proxy_tag));
 
     let mut sb_rules = Vec::new();

@@ -290,6 +290,7 @@ fn configuration(
         }
     }
     apply_split_tunneling(&mut config, mode, settings, primary)?;
+    apply_custom_routing(&mut config, settings, primary)?;
     Ok(config)
 }
 
@@ -394,6 +395,141 @@ fn split_rule(mut matchers: Vec<Value>, outbound: &str) -> Result<Value> {
     object.insert("action".into(), json!("route"));
     object.insert("outbound".into(), json!(outbound));
     Ok(rule)
+}
+
+/// Custom routing rule placement ahead of split tunneling and the profile
+/// defaults.
+fn apply_custom_routing(config: &mut Value, settings: &AppSettings, proxy: &str) -> Result<()> {
+    let referenced_rule_sets = settings
+        .routing_rules
+        .iter()
+        .filter(|rule| rule.enabled && rule.matcher == "rule_set")
+        .flat_map(|rule| rule.values.iter().map(String::as_str))
+        .collect::<Vec<_>>();
+    let rule_sets = settings
+        .geo_assets
+        .iter()
+        .filter(|asset| asset.enabled && !asset.path.trim().is_empty())
+        .filter(|asset| Path::new(&asset.path).is_file())
+        .filter(|asset| {
+            referenced_rule_sets
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(&asset.name))
+        })
+        .map(|asset| (format!("flare-rs-{}", asset.name), asset))
+        .collect::<Vec<_>>();
+
+    let mut custom_rules = Vec::new();
+    for rule in settings
+        .routing_rules
+        .iter()
+        .filter(|rule| rule.enabled && !rule.values.is_empty())
+    {
+        let mut object = serde_json::Map::new();
+        match rule.matcher.as_str() {
+            "domain" => {
+                object.insert("domain".into(), json!(rule.values));
+            }
+            "domain_suffix" => {
+                object.insert("domain_suffix".into(), json!(rule.values));
+            }
+            "domain_keyword" => {
+                object.insert("domain_keyword".into(), json!(rule.values));
+            }
+            "ip_cidr" => {
+                object.insert("ip_cidr".into(), json!(rule.values));
+            }
+            "process_name" => {
+                object.insert("process_name".into(), json!(rule.values));
+            }
+            "port" => {
+                let ports = rule
+                    .values
+                    .iter()
+                    .filter_map(|value| value.parse::<u16>().ok())
+                    .collect::<Vec<_>>();
+                if ports.is_empty() {
+                    continue;
+                }
+                object.insert("port".into(), json!(ports));
+            }
+            "rule_set" => {
+                let tags = rule
+                    .values
+                    .iter()
+                    .filter_map(|name| {
+                        rule_sets
+                            .iter()
+                            .find(|(_, asset)| asset.name.eq_ignore_ascii_case(name))
+                            .map(|(tag, _)| tag.clone())
+                    })
+                    .collect::<Vec<_>>();
+                if tags.is_empty() {
+                    continue;
+                }
+                object.insert("rule_set".into(), json!(tags));
+            }
+            _ => continue,
+        }
+        match rule.action.as_str() {
+            "direct" => {
+                let direct = ensure_direct_outbound(config)?;
+                object.insert("outbound".into(), json!(direct));
+            }
+            "block" => {
+                object.insert("action".into(), json!("reject"));
+            }
+            _ => {
+                object.insert("outbound".into(), json!(proxy));
+            }
+        }
+        custom_rules.push(Value::Object(object));
+    }
+
+    if rule_sets.is_empty() && custom_rules.is_empty() {
+        return Ok(());
+    }
+
+    let route = config["route"]
+        .as_object_mut()
+        .context("Invalid route configuration")?;
+
+    if !rule_sets.is_empty() {
+        let sets = rule_sets
+            .iter()
+            .map(|(tag, asset)| {
+                json!({
+                    "type": "local",
+                    "tag": tag,
+                    "format": asset.format,
+                    "path": asset.path,
+                })
+            })
+            .collect::<Vec<_>>();
+        route
+            .entry("rule_set")
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+            .context("Invalid rule sets")?
+            .extend(sets);
+    }
+
+    if !custom_rules.is_empty() {
+        let rules = route
+            .entry("rules")
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+            .context("Invalid routing rules")?;
+        let index = rules
+            .iter()
+            .position(|rule| rule["action"] == "hijack-dns")
+            .map(|index| index + 1)
+            .unwrap_or(0);
+        for (offset, rule) in custom_rules.into_iter().enumerate() {
+            rules.insert(index + offset, rule);
+        }
+    }
+    Ok(())
 }
 
 fn split_app_pattern(app: &str) -> String {
@@ -1049,7 +1185,6 @@ fn run_blocker(
     if mode != TunnelMode::Proxy {
         crate::elevation::prepare_core(&binary)?;
     }
-    verify_core(&binary)?;
     let config = blocker_configuration(mode, settings)?;
     let config = serde_json::to_vec(&config)?;
     if !matches!(cancelled.try_recv(), Err(TryRecvError::Empty)) {
@@ -1076,6 +1211,10 @@ fn blocker_configuration(mode: TunnelMode, settings: &AppSettings) -> Result<Val
     }
     Ok(json!({
         "log": {"level": "error"},
+        "dns": {
+            "servers": [{"type": "local", "tag": "blocked"}],
+            "rules": [{"action": "reject", "method": "drop"}]
+        },
         "inbounds": listeners,
         "outbounds": [{"type": "block", "tag": "block"}],
         "route": {
@@ -1440,6 +1579,10 @@ mod tests {
                 .unwrap()
                 .iter()
                 .all(|outbound| outbound["type"] == "block"));
+            assert_eq!(
+                config["dns"]["rules"],
+                json!([{"action": "reject", "method": "drop"}])
+            );
             let types: Vec<_> = config["inbounds"]
                 .as_array()
                 .unwrap()
@@ -1572,6 +1715,123 @@ mod tests {
         assert_eq!(config["route"]["final"], "direct");
 
         check_with_core(&config, "split tunneling per-category modes");
+    }
+
+    #[test]
+    fn custom_routing_rules_and_geo_files_reach_the_core() {
+        let profile = Profile {
+            uri: "vless://11111111-1111-1111-1111-111111111111@127.0.0.1:443?security=tls".into(),
+            ..Default::default()
+        };
+        let dir = std::env::temp_dir().join(format!("flare-routing-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let geo_path = dir.join("geosite-test.json");
+        std::fs::write(
+            &geo_path,
+            br#"{"version":1,"rules":[{"domain_suffix":["example.org"]}]}"#,
+        )
+        .unwrap();
+        let geo_path = geo_path.to_string_lossy().into_owned();
+
+        let rule =
+            |id: &str, matcher: &str, values: &[&str], action: &str| crate::settings::RoutingRule {
+                id: id.into(),
+                name: String::new(),
+                enabled: true,
+                matcher: matcher.into(),
+                values: values.iter().map(|value| value.to_string()).collect(),
+                action: action.into(),
+            };
+        let settings = AppSettings {
+            routing_rules: vec![
+                rule("proxy-rule", "domain_suffix", &["example.com"], "proxy"),
+                rule("direct-rule", "ip_cidr", &["10.0.0.0/8"], "direct"),
+                rule("block-rule", "domain_keyword", &["ads"], "block"),
+                rule("geo-rule", "rule_set", &["geosite-test"], "direct"),
+                crate::settings::RoutingRule {
+                    enabled: false,
+                    ..rule("disabled-rule", "domain", &["disabled.example"], "proxy")
+                },
+            ],
+            geo_assets: vec![
+                crate::settings::GeoAsset {
+                    id: "asset".into(),
+                    name: "geosite-test".into(),
+                    path: geo_path.clone(),
+                    format: "source".into(),
+                    size: 64,
+                    enabled: true,
+                },
+                crate::settings::GeoAsset {
+                    id: "unused".into(),
+                    name: "unused-set".into(),
+                    path: geo_path.clone(),
+                    format: "source".into(),
+                    size: 64,
+                    enabled: true,
+                },
+            ],
+            ..Default::default()
+        };
+
+        let config = configuration(&profile, &[], TunnelMode::Tun, &settings).unwrap();
+        let rules = config["route"]["rules"].as_array().unwrap();
+
+        let proxy_rule = rules
+            .iter()
+            .find(|rule| rule["domain_suffix"] == json!(["example.com"]))
+            .expect("proxy rule");
+        assert_eq!(proxy_rule["outbound"], "proxy");
+
+        let direct_rule = rules
+            .iter()
+            .find(|rule| rule["ip_cidr"] == json!(["10.0.0.0/8"]))
+            .expect("direct rule");
+        assert_ne!(direct_rule["outbound"], "proxy");
+        assert!(config["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|outbound| outbound["type"] == "direct"
+                && outbound["tag"] == direct_rule["outbound"]));
+
+        let block_rule = rules
+            .iter()
+            .find(|rule| rule["domain_keyword"] == json!(["ads"]))
+            .expect("block rule");
+        assert_eq!(block_rule["action"], "reject");
+
+        let geo_rule = rules
+            .iter()
+            .find(|rule| rule["rule_set"] == json!(["flare-rs-geosite-test"]))
+            .expect("geo rule");
+        assert_eq!(geo_rule["outbound"], direct_rule["outbound"]);
+
+        assert!(!rules
+            .iter()
+            .any(|rule| rule["domain"] == json!(["disabled.example"])));
+
+        let hijack = rules
+            .iter()
+            .position(|rule| rule["action"] == "hijack-dns")
+            .unwrap();
+        let custom = rules
+            .iter()
+            .position(|rule| rule["domain_suffix"] == json!(["example.com"]))
+            .unwrap();
+        assert!(custom > hijack);
+
+        let rule_sets = config["route"]["rule_set"].as_array().unwrap();
+        assert_eq!(rule_sets.len(), 1);
+        assert!(rule_sets.iter().any(|set| {
+            set["type"] == "local"
+                && set["tag"] == "flare-rs-geosite-test"
+                && set["format"] == "source"
+                && set["path"] == json!(geo_path)
+        }));
+
+        check_with_core(&config, "custom routing");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

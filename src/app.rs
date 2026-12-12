@@ -17,7 +17,7 @@ use gpui_base::input::{EditorState, InputEvent, InputState};
 
 use crate::components::{
     advanced_view, basic_dialog, basic_view, home_view, language_view, management_view,
-    personalization_view, ping_tab_view, placeholder_view, subscriptions_tab_view,
+    personalization_view, ping_tab_view, routing_dialog, routing_view, subscriptions_tab_view,
 };
 use crate::dns;
 use crate::i18n::{Language, Translations};
@@ -56,10 +56,12 @@ pub enum VpnStatus {
     Disconnecting,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum TunnelMode {
     Mixed,
     Proxy,
+    #[default]
     Tun,
 }
 
@@ -217,6 +219,10 @@ pub struct FlareVpnApp {
     pub split_apps_mode_gen: u64,
     pub split_domains_mode_gen: u64,
     pub split_processes: Vec<ProcessInfo>,
+    pub routing_dialog: Option<RoutingDialog>,
+    pub routing_dialog_gen: u64,
+    pub routing_matcher_gen: u64,
+    pub routing_action_gen: u64,
     pub inputs: HashMap<&'static str, InputField>,
     pub focused_input: Option<&'static str>,
     /// Event subscriptions of the created inputs; keeping them alive keeps
@@ -407,6 +413,14 @@ pub struct SplitDialog {
     pub picker: bool,
 }
 
+#[derive(Clone, Debug)]
+pub struct RoutingDialog {
+    pub rule_id: Option<String>,
+    pub matcher: String,
+    pub action: String,
+    pub values: Vec<String>,
+}
+
 pub struct InputField {
     pub key: &'static str,
     pub state: Entity<InputState>,
@@ -472,7 +486,7 @@ impl FlareVpnApp {
         Self {
             status: VpnStatus::Disconnected,
             active_tab: Tab::Basic,
-            tunnel_mode: TunnelMode::Tun,
+            tunnel_mode: settings.tunnel_mode,
             language,
             font_family: font_family.into(),
             subscriptions,
@@ -527,7 +541,7 @@ impl FlareVpnApp {
             tunnel: None,
             tunnel_session: 0,
             reload_gen: 0,
-            active_mode: TunnelMode::Tun,
+            active_mode: settings.tunnel_mode,
             blocker: None,
             blocker_gen: 0,
             reconnect_attempt: 0,
@@ -549,6 +563,10 @@ impl FlareVpnApp {
             split_apps_mode_gen: 0,
             split_domains_mode_gen: 0,
             split_processes: Vec::new(),
+            routing_dialog: None,
+            routing_dialog_gen: 0,
+            routing_matcher_gen: 0,
+            routing_action_gen: 0,
             inputs: HashMap::new(),
             focused_input: None,
             input_subscriptions: Vec::new(),
@@ -785,6 +803,7 @@ impl FlareVpnApp {
     fn connect(&mut self, cx: &mut Context<Self>) -> bool {
         self.reconnect_gen = self.reconnect_gen.wrapping_add(1);
         if let Some(blocker) = self.blocker.take() {
+            self.blocker_gen = self.blocker_gen.wrapping_add(1);
             let gen = self.reconnect_gen;
             self.set_status(VpnStatus::Connecting, cx);
             cx.spawn(async move |this, cx| {
@@ -793,7 +812,7 @@ impl FlareVpnApp {
                     if app.reconnect_gen != gen || app.status != VpnStatus::Connecting {
                         return;
                     }
-                    if !app.launch_session(cx) {
+                    if !app.launch_session(true, cx) {
                         app.set_status(VpnStatus::Disconnected, cx);
                     }
                 });
@@ -801,16 +820,19 @@ impl FlareVpnApp {
             .detach();
             return true;
         }
-        self.launch_session(cx)
+        self.launch_session(false, cx)
     }
 
-    fn launch_session(&mut self, cx: &mut Context<Self>) -> bool {
+    fn launch_session(&mut self, restore_blocker: bool, cx: &mut Context<Self>) -> bool {
         let Some(profile) = self
             .selected_profile
             .as_deref()
             .and_then(|id| self.find_profile(id))
             .cloned()
         else {
+            if restore_blocker && self.settings.kill_switch {
+                self.start_blocker(cx);
+            }
             return false;
         };
         if self.tunnel_mode != TunnelMode::Proxy {
@@ -848,7 +870,9 @@ impl FlareVpnApp {
                 if self.tunnel_mode == TunnelMode::Proxy {
                     crate::system_proxy::restore();
                 }
-                if self.reconnect_attempt > 0 {
+                let blocked =
+                    !restore_blocker || !self.settings.kill_switch || self.start_blocker(cx);
+                if self.reconnect_attempt > 0 && blocked {
                     self.schedule_reconnect(cx);
                 }
                 return false;
@@ -933,14 +957,23 @@ impl FlareVpnApp {
     }
 
     fn handle_unexpected_exit(&mut self, cx: &mut Context<Self>) {
-        if self.settings.auto_reconnect {
-            if self.settings.kill_switch {
-                self.start_blocker(cx);
+        if !self.settings.kill_switch {
+            if self.settings.auto_reconnect {
+                self.schedule_reconnect(cx);
+            } else {
+                self.reconnect_attempt = 0;
+                self.release_network_state();
             }
+            return;
+        }
+        if !self.start_blocker(cx) {
+            self.reconnect_attempt = 0;
+            return;
+        }
+        if self.settings.auto_reconnect {
             self.schedule_reconnect(cx);
         } else {
             self.reconnect_attempt = 0;
-            self.release_network_state();
         }
     }
 
@@ -949,7 +982,9 @@ impl FlareVpnApp {
         let attempt = self.reconnect_attempt as usize;
         if attempt >= DELAYS.len() {
             self.reconnect_attempt = 0;
-            self.release_network_state();
+            if !self.settings.kill_switch {
+                self.release_network_state();
+            }
             let message = self.strings().common.reconnect_failed.to_string();
             self.show_toast(ToastKind::Warning, message, cx);
             return;
@@ -971,9 +1006,9 @@ impl FlareVpnApp {
         .detach();
     }
 
-    fn start_blocker(&mut self, cx: &mut Context<Self>) {
+    fn start_blocker(&mut self, cx: &mut Context<Self>) -> bool {
         if self.blocker.is_some() {
-            return;
+            return true;
         }
         self.blocker_gen = self.blocker_gen.wrapping_add(1);
         let gen = self.blocker_gen;
@@ -986,20 +1021,29 @@ impl FlareVpnApp {
                             continue;
                         };
                         let _ = this.update(cx, |app, cx| {
-                            if app.blocker_gen == gen {
-                                app.blocker = None;
+                            if app.blocker_gen != gen {
+                                return;
                             }
-                            if let Some(error) = error {
-                                app.record_event(format!("kill switch: {error}"));
-                                cx.notify();
-                            }
+                            app.blocker = None;
+                            app.reconnect_gen = app.reconnect_gen.wrapping_add(1);
+                            app.reconnect_attempt = 0;
+                            let text = error.unwrap_or_else(|| {
+                                app.strings().common.kill_switch_stopped.to_string()
+                            });
+                            app.record_event(format!("kill switch: {text}"));
+                            app.show_toast(ToastKind::Error, text, cx);
                         });
                         break;
                     }
                 })
                 .detach();
+                true
             }
-            Err(error) => self.show_toast(ToastKind::Warning, error.to_string(), cx),
+            Err(error) => {
+                self.record_event(format!("kill switch: {error}"));
+                self.show_toast(ToastKind::Error, error.to_string(), cx);
+                false
+            }
         }
     }
 
@@ -1675,6 +1719,395 @@ impl FlareVpnApp {
         }
     }
 
+    pub fn open_routing_dialog(
+        &mut self,
+        rule_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let existing = rule_id
+            .as_deref()
+            .and_then(|id| {
+                self.settings
+                    .routing_rules
+                    .iter()
+                    .find(|rule| rule.id == id)
+            })
+            .cloned();
+        let (dialog, name) = match existing {
+            Some(rule) => (
+                RoutingDialog {
+                    rule_id: Some(rule.id),
+                    matcher: rule.matcher,
+                    action: rule.action,
+                    values: rule.values,
+                },
+                rule.name,
+            ),
+            None => (
+                RoutingDialog {
+                    rule_id: None,
+                    matcher: "domain_suffix".to_string(),
+                    action: "proxy".to_string(),
+                    values: Vec::new(),
+                },
+                String::new(),
+            ),
+        };
+
+        self.input("routing_rule_name")
+            .clone()
+            .update(cx, |state, cx| state.set_value(name, window, cx));
+        self.input("routing_value_input")
+            .clone()
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.update_routing_value_placeholder(&dialog.matcher, window, cx);
+
+        self.routing_dialog = Some(dialog);
+        self.routing_dialog_gen = self.routing_dialog_gen.wrapping_add(1);
+        self.routing_matcher_gen = 0;
+        self.routing_action_gen = 0;
+        self.input("routing_rule_name")
+            .clone()
+            .update(cx, |state, cx| state.focus(window, cx));
+        cx.notify();
+    }
+
+    pub fn close_routing_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.routing_dialog.take().is_some() {
+            self.home_focus.focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub fn set_routing_matcher(
+        &mut self,
+        matcher: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let matcher = settings::normalize_routing_matcher(matcher).to_string();
+        let Some(dialog) = &mut self.routing_dialog else {
+            return;
+        };
+        if dialog.matcher == matcher {
+            return;
+        }
+        dialog.matcher = matcher;
+        dialog.values = std::mem::take(&mut dialog.values)
+            .into_iter()
+            .filter_map(|value| settings::normalize_routing_value(&dialog.matcher, &value))
+            .collect();
+        let matcher = dialog.matcher.clone();
+        self.routing_matcher_gen = self.routing_matcher_gen.wrapping_add(1);
+        self.input("routing_value_input")
+            .clone()
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.update_routing_value_placeholder(&matcher, window, cx);
+        if matcher != "rule_set" {
+            self.input("routing_value_input")
+                .clone()
+                .update(cx, |state, cx| state.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    pub fn set_routing_action(&mut self, action: &str, cx: &mut Context<Self>) {
+        let action = settings::normalize_routing_action(action).to_string();
+        let Some(dialog) = &mut self.routing_dialog else {
+            return;
+        };
+        if dialog.action != action {
+            dialog.action = action;
+            self.routing_action_gen = self.routing_action_gen.wrapping_add(1);
+            cx.notify();
+        }
+    }
+
+    pub fn add_routing_value(
+        &mut self,
+        key: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(dialog) = &self.routing_dialog else {
+            return;
+        };
+        let matcher = dialog.matcher.clone();
+        let raw = self.input(key).read(cx).value().trim().to_string();
+        let Some(value) = settings::normalize_routing_value(&matcher, &raw) else {
+            return;
+        };
+        let added = self.push_routing_value(value);
+        self.input(key)
+            .clone()
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        if added {
+            self.input(key)
+                .clone()
+                .update(cx, |state, cx| state.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    pub fn remove_routing_value(&mut self, value: &str, cx: &mut Context<Self>) {
+        let Some(dialog) = &mut self.routing_dialog else {
+            return;
+        };
+        dialog
+            .values
+            .retain(|existing| !existing.eq_ignore_ascii_case(value));
+        cx.notify();
+    }
+
+    pub fn toggle_routing_asset_value(&mut self, name: &str, cx: &mut Context<Self>) {
+        let Some(dialog) = &self.routing_dialog else {
+            return;
+        };
+        if dialog
+            .values
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(name))
+        {
+            self.remove_routing_value(name, cx);
+        } else {
+            self.push_routing_value(name.to_string());
+            cx.notify();
+        }
+    }
+
+    fn push_routing_value(&mut self, value: String) -> bool {
+        let Some(dialog) = &mut self.routing_dialog else {
+            return false;
+        };
+        if dialog
+            .values
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&value))
+        {
+            return false;
+        }
+        dialog.values.push(value);
+        true
+    }
+
+    fn update_routing_value_placeholder(
+        &self,
+        matcher: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let placeholder = match matcher {
+            "domain" | "domain_suffix" => "example.com",
+            "domain_keyword" => "ads",
+            "ip_cidr" => "10.0.0.0/8",
+            "process_name" => "chrome",
+            "port" => "443",
+            _ => "",
+        };
+        self.input("routing_value_input")
+            .clone()
+            .update(cx, |state, cx| {
+                state.set_placeholder(placeholder, window, cx)
+            });
+    }
+
+    pub fn save_routing_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(mut dialog) = self.routing_dialog.take() else {
+            return;
+        };
+        if dialog.matcher != "rule_set" {
+            let raw = self
+                .input("routing_value_input")
+                .read(cx)
+                .value()
+                .trim()
+                .to_string();
+            if let Some(value) = settings::normalize_routing_value(&dialog.matcher, &raw) {
+                if !dialog
+                    .values
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(&value))
+                {
+                    dialog.values.push(value);
+                }
+            }
+        }
+        if dialog.values.is_empty() {
+            let focus_value_input = dialog.matcher != "rule_set";
+            self.routing_dialog = Some(dialog);
+            if focus_value_input {
+                self.input("routing_value_input")
+                    .clone()
+                    .update(cx, |state, cx| state.focus(window, cx));
+            }
+            cx.notify();
+            return;
+        }
+
+        let name = self
+            .input("routing_rule_name")
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let enabled = dialog
+            .rule_id
+            .as_deref()
+            .and_then(|id| {
+                self.settings
+                    .routing_rules
+                    .iter()
+                    .find(|rule| rule.id == id)
+                    .map(|rule| rule.enabled)
+            })
+            .unwrap_or(true);
+        let rule = settings::sanitize_routing_rule(settings::RoutingRule {
+            id: dialog.rule_id.unwrap_or_default(),
+            name,
+            enabled,
+            matcher: dialog.matcher,
+            values: dialog.values,
+            action: dialog.action,
+        });
+
+        match self
+            .settings
+            .routing_rules
+            .iter_mut()
+            .find(|existing| existing.id == rule.id)
+        {
+            Some(existing) => *existing = rule,
+            None => self.settings.routing_rules.push(rule),
+        }
+        settings::save(&self.settings);
+        let message = self.strings().routing_tab.saved.to_string();
+        self.show_toast(ToastKind::Success, message, cx);
+        self.home_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    pub fn toggle_routing_rule(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(rule) = self
+            .settings
+            .routing_rules
+            .iter_mut()
+            .find(|rule| rule.id == id)
+        else {
+            return;
+        };
+        rule.enabled = !rule.enabled;
+        settings::save(&self.settings);
+        cx.notify();
+    }
+
+    pub fn delete_routing_rule(&mut self, id: &str, cx: &mut Context<Self>) {
+        let before = self.settings.routing_rules.len();
+        self.settings.routing_rules.retain(|rule| rule.id != id);
+        if self.settings.routing_rules.len() != before {
+            settings::save(&self.settings);
+            cx.notify();
+        }
+    }
+
+    pub fn move_routing_rule(&mut self, id: &str, delta: i32, cx: &mut Context<Self>) {
+        let Some(index) = self
+            .settings
+            .routing_rules
+            .iter()
+            .position(|rule| rule.id == id)
+        else {
+            return;
+        };
+        let target = index as i32 + delta;
+        if target < 0 || target >= self.settings.routing_rules.len() as i32 {
+            return;
+        }
+        self.settings.routing_rules.swap(index, target as usize);
+        settings::save(&self.settings);
+        cx.notify();
+    }
+
+    pub fn toggle_geo_asset(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(asset) = self
+            .settings
+            .geo_assets
+            .iter_mut()
+            .find(|asset| asset.id == id)
+        else {
+            return;
+        };
+        asset.enabled = !asset.enabled;
+        settings::save(&self.settings);
+        cx.notify();
+    }
+
+    pub fn delete_geo_asset(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(index) = self
+            .settings
+            .geo_assets
+            .iter()
+            .position(|asset| asset.id == id)
+        else {
+            return;
+        };
+        let asset = self.settings.geo_assets.remove(index);
+        if let Some(dir) = settings::rulesets_dir() {
+            if std::path::Path::new(&asset.path).starts_with(&dir) {
+                let _ = std::fs::remove_file(&asset.path);
+            }
+        }
+        for rule in &mut self.settings.routing_rules {
+            if rule.matcher == "rule_set" {
+                rule.values
+                    .retain(|value| !value.eq_ignore_ascii_case(&asset.name));
+            }
+        }
+        self.settings.routing_rules =
+            settings::sanitize_routing_rules(std::mem::take(&mut self.settings.routing_rules));
+        settings::save(&self.settings);
+        cx.notify();
+    }
+
+    pub fn import_geo_assets(&mut self, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: None,
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = receiver.await else {
+                return;
+            };
+            let Some(dir) = settings::rulesets_dir() else {
+                return;
+            };
+            let task = cx.background_executor().spawn(async move {
+                paths
+                    .into_iter()
+                    .filter_map(|path| copy_geo_asset(&dir, path))
+                    .collect::<Vec<_>>()
+            });
+            let imported = task.await;
+            let _ = this.update(cx, |app, cx| {
+                if imported.is_empty() {
+                    let message = app.strings().routing_tab.upload_failed.to_string();
+                    app.show_toast(ToastKind::Error, message, cx);
+                    return;
+                }
+                app.settings.geo_assets.extend(imported);
+                app.settings.geo_assets =
+                    settings::sanitize_geo_assets(std::mem::take(&mut app.settings.geo_assets));
+                settings::save(&app.settings);
+                let message = app.strings().routing_tab.upload_success.to_string();
+                app.show_toast(ToastKind::Success, message, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub fn submit_home_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.home_dialog.clone() {
             Some(HomeDialog::Import) => {
@@ -1793,6 +2226,8 @@ impl FlareVpnApp {
         if self.tunnel_mode != mode {
             self.set_status(VpnStatus::Disconnected, cx);
             self.tunnel_mode = mode;
+            self.settings.tunnel_mode = mode;
+            settings::save(&self.settings);
             self.record_event(mode.label(self.strings()).to_owned());
             cx.notify();
         }
@@ -2753,7 +3188,7 @@ impl FlareVpnApp {
                 if !value {
                     self.reconnect_gen = self.reconnect_gen.wrapping_add(1);
                     self.reconnect_attempt = 0;
-                    if self.blocker.is_some() {
+                    if self.blocker.is_some() && !self.settings.kill_switch {
                         self.release_network_state();
                     }
                 }
@@ -3689,7 +4124,7 @@ impl FlareVpnApp {
     /// Every settings input, created up front on the first frame. The inputs
     /// are tiny; creating them eagerly keeps the tab render paths free of
     /// window plumbing.
-    const INPUT_KEYS: [&'static str; 19] = [
+    const INPUT_KEYS: [&'static str; 21] = [
         "fragmentation_timeout",
         "mux_concurrency",
         "mtu_value",
@@ -3706,6 +4141,8 @@ impl FlareVpnApp {
         "split_app_input",
         "split_domain_input",
         "split_search",
+        "routing_rule_name",
+        "routing_value_input",
         "mgmt_key",
         "mgmt_rename",
         "accent_hex",
@@ -3735,6 +4172,7 @@ impl FlareVpnApp {
                 "split_app_input" => self.strings().basic_tab.app_placeholder,
                 "split_domain_input" => self.strings().basic_tab.domain_placeholder,
                 "split_search" => self.strings().basic_tab.search_apps,
+                "routing_rule_name" => self.strings().routing_tab.rule_name_placeholder,
                 "mgmt_key" => self.strings().mgmt.key_placeholder,
                 _ => "",
             };
@@ -3798,6 +4236,19 @@ impl FlareVpnApp {
                         gpui_base::input::InputEvent::PressEnter { .. } => {
                             if matches!(key, "split_app_input" | "split_domain_input") {
                                 app.add_split_from_input(key, window, cx);
+                            }
+                            if key == "routing_value_input" {
+                                app.add_routing_value(key, window, cx);
+                            }
+                            if key == "routing_rule_name"
+                                && app
+                                    .routing_dialog
+                                    .as_ref()
+                                    .is_some_and(|dialog| dialog.matcher != "rule_set")
+                            {
+                                app.input("routing_value_input")
+                                    .clone()
+                                    .update(cx, |state, cx| state.focus(window, cx));
                             }
                             if key == "mgmt_key" {
                                 app.mgmt_login_with_key(cx);
@@ -4067,10 +4518,10 @@ impl FlareVpnApp {
             Tab::Ping => ping_tab_view(self, cx),
             Tab::Subscriptions => subscriptions_tab_view(self, cx),
             Tab::Advanced => advanced_view(self, cx),
+            Tab::Routing => routing_view(self, cx),
             Tab::Personalization => personalization_view(self, cx),
             Tab::Language => language_view(self, cx),
             Tab::Management => management_view(self, cx),
-            tab => placeholder_view(self, tab),
         };
 
         div()
@@ -4096,8 +4547,47 @@ impl FlareVpnApp {
                     ),
             )
             .when_some(basic_dialog(self, cx), |root, dialog| root.child(dialog))
+            .when_some(routing_dialog(self, cx), |root, dialog| root.child(dialog))
             .into_any_element()
     }
+}
+
+fn copy_geo_asset(dir: &std::path::Path, path: std::path::PathBuf) -> Option<settings::GeoAsset> {
+    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+    if !matches!(extension.as_str(), "srs" | "json") {
+        return None;
+    }
+    let size = std::fs::metadata(&path).ok()?.len();
+    if size == 0 || size > 64 * 1024 * 1024 {
+        return None;
+    }
+    let valid = if extension == "srs" {
+        std::fs::read(&path)
+            .ok()
+            .is_some_and(|bytes| bytes.starts_with(b"SRS"))
+    } else {
+        std::fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .is_some_and(|value| value["rules"].is_array())
+    };
+    if !valid {
+        return None;
+    }
+    let stem = path.file_stem()?.to_str()?;
+    let name = settings::sanitize_asset_name(stem).unwrap_or_else(|| "geo".to_string());
+    let id = uuid::Uuid::new_v4().to_string();
+    let destination = dir.join(format!("{id}.{extension}"));
+    std::fs::copy(&path, &destination).ok()?;
+    let destination = destination.to_string_lossy().into_owned();
+    Some(settings::GeoAsset {
+        id,
+        name,
+        format: settings::rule_set_format(&destination).to_string(),
+        path: destination,
+        size,
+        enabled: true,
+    })
 }
 
 fn encryption_key(prefix: &'static str, encryption: &'static str) -> &'static str {
@@ -4515,6 +5005,108 @@ mod tests {
                 app.settings.split_tunneling_domains,
                 vec!["example.com".to_string()]
             );
+        });
+    }
+
+    #[gpui::test]
+    fn routing_tab_renders_rules_and_geo_assets(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let window = cx.open_window(size(px(900.), px(900.)), |_, cx| {
+            let mut app = FlareVpnApp::new(cx);
+            app.settings.routing_rules = vec![crate::settings::RoutingRule {
+                id: "rule-1".into(),
+                name: "Block ads".into(),
+                enabled: true,
+                matcher: "domain_keyword".into(),
+                values: vec!["ads".into()],
+                action: "block".into(),
+            }];
+            app.settings.geo_assets = vec![crate::settings::GeoAsset {
+                id: "asset-1".into(),
+                name: "geosite-test".into(),
+                path: "/tmp/geosite-test.json".into(),
+                format: "source".into(),
+                size: 512,
+                enabled: true,
+            }];
+            app
+        });
+        let app = window.root(cx).unwrap();
+        cx.update_window(window.into(), |_, window, cx| {
+            app.update(cx, |app, cx| {
+                app.open_settings(Some(Tab::Routing), window, cx)
+            });
+        })
+        .unwrap();
+        let mut ui = VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+
+        assert!(ui.debug_bounds("routing-add-rule").is_some());
+        assert!(ui.debug_bounds("routing-upload-geo").is_some());
+        assert_eq!(
+            app.read_with(cx, |app, _| app.settings.routing_rules.len()),
+            1
+        );
+        assert_eq!(app.read_with(cx, |app, _| app.settings.geo_assets.len()), 1);
+    }
+
+    #[gpui::test]
+    fn routing_tab_creates_a_rule_with_values_and_action(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let window = cx.open_window(size(px(900.), px(800.)), |_, cx| FlareVpnApp::new(cx));
+        let app = window.root(cx).unwrap();
+        cx.update_window(window.into(), |_, window, cx| {
+            app.update(cx, |app, cx| {
+                app.open_settings(Some(Tab::Routing), window, cx)
+            });
+        })
+        .unwrap();
+        let mut ui = VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+
+        let click = |ui: &mut VisualTestContext, selector| {
+            let position = ui.debug_bounds(selector).expect(selector).center();
+            ui.simulate_click(position, Modifiers::none());
+            ui.run_until_parked();
+        };
+
+        click(&mut ui, "routing-add-rule");
+        cx.read(|cx| assert!(app.read(cx).routing_dialog.is_some()));
+        ui.simulate_input("Block ads");
+        click(&mut ui, "routing-matcher-domain_keyword");
+        cx.update_window(window.into(), |_, window, cx| {
+            app.update(cx, |app, cx| {
+                app.input("routing_value_input")
+                    .clone()
+                    .update(cx, |state, cx| state.focus(window, cx));
+            });
+        })
+        .unwrap();
+        ui.simulate_input("ads");
+        ui.simulate_keystrokes("enter");
+        ui.run_until_parked();
+        click(&mut ui, "routing-action-block");
+        click(&mut ui, "routing-dialog-save");
+
+        cx.read(|cx| {
+            let app = app.read(cx);
+            assert!(app.routing_dialog.is_none());
+            let rule = app
+                .settings
+                .routing_rules
+                .iter()
+                .rev()
+                .find(|rule| rule.name == "Block ads")
+                .expect("saved rule");
+            assert_eq!(rule.matcher, "domain_keyword");
+            assert_eq!(rule.values, vec!["ads".to_string()]);
+            assert_eq!(rule.action, "block");
         });
     }
 

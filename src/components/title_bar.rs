@@ -11,6 +11,7 @@ pub fn render(
 ) -> impl IntoElement {
     let control_width = if stacked { 29. } else { 43. };
     div()
+        .id("titlebar")
         .flex()
         .flex_none()
         .h(px(if stacked { 39. } else { 43. }))
@@ -18,6 +19,9 @@ pub fn render(
         .bg(gradient(180., 0x222126ff, 0x1b1b20ff))
         .border_b_1()
         .border_color(rgb(0x09090b))
+        .on_mouse_down(MouseButton::Right, |event, window, _| {
+            window.show_window_menu(event.position)
+        })
         .child(
             div()
                 .id("titlebar-drag-region")

@@ -200,10 +200,9 @@ jobs:
             install.ps1
           body: |
             # Changelog
-            - Added DNS race
-            - Improved DNS configuration
-            - Added logging settings
-            - Various UI improvements
+            - Added routing settings
+            - Improved kill switch
+            - Various bug fixes
 
   installer:
     name: Installer ${{ matrix.distro }}

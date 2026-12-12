@@ -305,7 +305,7 @@ fn build_minimal_sing_box_config(mut proxy_outbounds: Vec<Value>, proxy_server: 
         route_rules.push(json!({"domain": proxy_domains, "outbound": "direct"}));
     }
     sb.insert("route".to_string(), json!({
-        "auto_detect_interface": false,
+        "auto_detect_interface": true,
         "default_domain_resolver": "dns-direct",
         "final": "proxy",
         "rules": route_rules

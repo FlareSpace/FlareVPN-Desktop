@@ -26,33 +26,59 @@ pub fn render(app: &mut FlareVpnApp, cx: &mut Context<FlareVpnApp>) -> AnyElemen
     );
     let mut details = Vec::new();
     if proxy_mode {
-        details.push(
-            div()
-                .px(px(16.0))
-                .py(px(12.0))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.0))
-                        .px(px(10.0))
-                        .py(px(9.0))
-                        .rounded(px(8.0))
-                        .bg(rgba(colors::accent_alpha(0x12)))
-                        .border_1()
-                        .border_color(rgba(colors::accent_alpha(0x33)))
-                        .text_size(px(12.0))
-                        .line_height(px(16.0))
-                        .text_color(rgb(colors::TEXT_SECONDARY))
-                        .child(glyph("info", 15.0, colors::accent()))
-                        .child(basic.split_proxy_notice),
-                )
-                .into_any_element(),
-        );
+        details.push(info_notice(basic.split_proxy_notice));
         details.push(ui::divider());
     }
 
     details.push(split_entries_row(app, cx));
+
+    let mut connection_rows = vec![
+        ui::toggle_row(
+            app,
+            basic.autostart_title,
+            Some(basic.autostart_desc),
+            "autostart",
+            cx,
+        ),
+        ui::toggle_row(
+            app,
+            basic.auto_connect_title,
+            Some(basic.auto_connect_desc),
+            "auto_connect",
+            cx,
+        ),
+        ui::toggle_row(
+            app,
+            basic.auto_reconnect_title,
+            Some(basic.auto_reconnect_desc),
+            "auto_reconnect",
+            cx,
+        ),
+        ui::toggle_row(
+            app,
+            basic.kill_switch_title,
+            Some(basic.kill_switch_desc),
+            "kill_switch",
+            cx,
+        ),
+    ];
+    if app.settings.kill_switch && proxy_mode {
+        connection_rows.push(info_notice(basic.kill_switch_proxy_notice));
+    }
+    connection_rows.push(ui::toggle_row(
+        app,
+        basic.close_to_tray_title,
+        Some(basic.close_to_tray_desc),
+        "close_to_tray",
+        cx,
+    ));
+    connection_rows.push(ui::toggle_row(
+        app,
+        basic.expand_subscriptions_title,
+        Some(basic.expand_subscriptions_desc),
+        "expand_subscriptions_on_start",
+        cx,
+    ));
 
     ui::settings_page(
         app.settings_scroll.clone(),
@@ -92,57 +118,34 @@ pub fn render(app: &mut FlareVpnApp, cx: &mut Context<FlareVpnApp>) -> AnyElemen
                 ],
                 None,
             ),
-            ui::section(
-                basic.connection_title,
-                vec![
-                    ui::toggle_row(
-                        app,
-                        basic.autostart_title,
-                        Some(basic.autostart_desc),
-                        "autostart",
-                        cx,
-                    ),
-                    ui::toggle_row(
-                        app,
-                        basic.auto_connect_title,
-                        Some(basic.auto_connect_desc),
-                        "auto_connect",
-                        cx,
-                    ),
-                    ui::toggle_row(
-                        app,
-                        basic.auto_reconnect_title,
-                        Some(basic.auto_reconnect_desc),
-                        "auto_reconnect",
-                        cx,
-                    ),
-                    ui::toggle_row(
-                        app,
-                        basic.kill_switch_title,
-                        Some(basic.kill_switch_desc),
-                        "kill_switch",
-                        cx,
-                    ),
-                    ui::toggle_row(
-                        app,
-                        basic.close_to_tray_title,
-                        Some(basic.close_to_tray_desc),
-                        "close_to_tray",
-                        cx,
-                    ),
-                    ui::toggle_row(
-                        app,
-                        basic.expand_subscriptions_title,
-                        Some(basic.expand_subscriptions_desc),
-                        "expand_subscriptions_on_start",
-                        cx,
-                    ),
-                ],
-                None,
-            ),
+            ui::section(basic.connection_title, connection_rows, None),
             logging_section(app, cx),
         ],
     )
+}
+
+fn info_notice(text: &'static str) -> AnyElement {
+    div()
+        .px(px(16.0))
+        .py(px(12.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .px(px(10.0))
+                .py(px(9.0))
+                .rounded(px(8.0))
+                .bg(rgba(colors::accent_alpha(0x12)))
+                .border_1()
+                .border_color(rgba(colors::accent_alpha(0x33)))
+                .text_size(px(12.0))
+                .line_height(px(16.0))
+                .text_color(rgb(colors::TEXT_SECONDARY))
+                .child(glyph("info", 15.0, colors::accent()))
+                .child(text),
+        )
+        .into_any_element()
 }
 
 fn logging_section(app: &mut FlareVpnApp, cx: &mut Context<FlareVpnApp>) -> AnyElement {

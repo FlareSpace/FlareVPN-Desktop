@@ -1532,6 +1532,7 @@ fn traffic_card(app: &FlareVpnApp) -> AnyElement {
             .relative()
             .w_full()
             .h(px(158.))
+            .overflow_hidden()
             .child(
                 canvas(
                     |bounds, _, _| bounds,
@@ -2169,25 +2170,26 @@ fn smooth_path(
 ) -> Option<Path> {
     let first = *points.first()?;
     let last = *points.last()?;
+    let coords: Vec<(f32, f32)> = points
+        .iter()
+        .map(|point| (f32::from(point.x), f32::from(point.y)))
+        .collect();
     let mut builder = match stroke {
         Some(width) => PathBuilder::stroke(width),
         None => PathBuilder::fill(),
     };
     builder.move_to(first);
-    for index in 0..points.len().saturating_sub(1) {
-        let previous = points[index.saturating_sub(1)];
-        let current = points[index];
-        let next = points[index + 1];
-        let after = points[(index + 2).min(points.len() - 1)];
-        let control_a = gpui::point(
-            current.x + (next.x - previous.x) / 6.0,
-            current.y + (next.y - previous.y) / 6.0,
+    for index in 0..coords.len().saturating_sub(1) {
+        let (start_x, start_y) = coords[index];
+        let (end_x, end_y) = coords[index + 1];
+        let step = (end_x - start_x) / 3.0;
+        let start_slope = curve_slope(&coords, index);
+        let end_slope = curve_slope(&coords, index + 1);
+        builder.cubic_bezier_to(
+            gpui::point(px(end_x), px(end_y)),
+            gpui::point(px(start_x + step), px(start_y + start_slope * step)),
+            gpui::point(px(end_x - step), px(end_y - end_slope * step)),
         );
-        let control_b = gpui::point(
-            next.x - (after.x - current.x) / 6.0,
-            next.y - (after.y - current.y) / 6.0,
-        );
-        builder.cubic_bezier_to(next, control_a, control_b);
     }
     if let Some(bottom) = fill_bottom {
         builder.line_to(gpui::point(last.x, bottom));
@@ -2195,6 +2197,36 @@ fn smooth_path(
         builder.close();
     }
     builder.build().ok()
+}
+
+// Fritsch-Carlson tangents keep the curve inside each segment, so unevenly
+// spaced samples cannot fling the line across the card.
+fn curve_slope(coords: &[(f32, f32)], index: usize) -> f32 {
+    let last = coords.len() - 1;
+    let secant = |from: usize, to: usize| {
+        let dx = coords[to].0 - coords[from].0;
+        if dx.abs() < 0.5 {
+            0.0
+        } else {
+            (coords[to].1 - coords[from].1) / dx
+        }
+    };
+    if index == 0 {
+        return secant(0, 1);
+    }
+    if index == last {
+        return secant(last - 1, last);
+    }
+    let before = secant(index - 1, index);
+    let after = secant(index, index + 1);
+    if before * after <= 0.0 {
+        return 0.0;
+    }
+    let dx_before = coords[index].0 - coords[index - 1].0;
+    let dx_after = coords[index + 1].0 - coords[index].0;
+    let weight_before = 2.0 * dx_after + dx_before;
+    let weight_after = dx_after + 2.0 * dx_before;
+    (weight_before + weight_after) / (weight_before / before + weight_after / after)
 }
 
 fn paint_circle(window: &mut Window, center: Point<Pixels>, radius: Pixels, color: gpui::Rgba) {
@@ -3031,4 +3063,25 @@ fn dialog_shell(
         )
         .child(panel)
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::curve_slope;
+
+    #[test]
+    fn curve_slopes_stay_flat_on_clustered_samples() {
+        let coords = [(45.0, 152.9), (45.4, 152.9), (49.9, 149.0), (490.0, 228.9)];
+        let slopes: Vec<f32> = (0..coords.len())
+            .map(|index| curve_slope(&coords, index))
+            .collect();
+        assert_eq!(slopes[..3], [0.0, 0.0, 0.0]);
+        assert!(slopes[3] > 0.0 && slopes[3] < 0.5);
+    }
+
+    #[test]
+    fn curve_slopes_flatten_at_turning_points() {
+        let coords = [(0.0, 0.0), (1.0, 2.0), (2.0, 0.0)];
+        assert_eq!(curve_slope(&coords, 1), 0.0);
+    }
 }
