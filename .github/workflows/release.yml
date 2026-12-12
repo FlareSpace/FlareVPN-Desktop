@@ -328,7 +328,7 @@ jobs:
               'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
           )
           $entry = Get-ItemProperty -Path $keys -ErrorAction SilentlyContinue |
-              Where-Object { $_.DisplayName -eq 'Flare VPN' } |
+              Where-Object { $_.DisplayName -like 'Flare VPN*' } |
               Select-Object -First 1
           if (-not $entry) {
               throw 'uninstall registry entry not found'
