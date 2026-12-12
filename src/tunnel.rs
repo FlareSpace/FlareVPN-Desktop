@@ -23,6 +23,10 @@ const PROXY_PORT: u16 = 2080;
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 const STARTUP_GRACE: Duration = Duration::from_millis(800);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[cfg(windows)]
+const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
 pub enum Event {
     Started(Option<TrafficApi>),
@@ -1164,7 +1168,14 @@ fn run(
 }
 
 fn verify_core(binary: &Path) -> Result<()> {
-    let version = Command::new(binary).arg("version").output()?;
+    let mut command = Command::new(binary);
+    command.arg("version").stdin(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let version = command.output()?;
     let expected = format!("sing-box version {VERSION}");
     if !version.status.success()
         || String::from_utf8_lossy(&version.stdout).lines().next() != Some(expected.as_str())
@@ -1242,7 +1253,8 @@ fn run_core(
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0000_0200);
+
+        command.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
     }
     #[cfg(unix)]
     {
@@ -1357,13 +1369,15 @@ fn stop_child(child: &mut Child) {
         }
     }
     #[cfg(windows)]
-    {
-        #[link(name = "kernel32")]
-        extern "system" {
-            fn GenerateConsoleCtrlEvent(event: u32, process_group: u32) -> i32;
-        }
-        unsafe {
-            GenerateConsoleCtrlEvent(1, child.id());
+    unsafe {
+        use windows_sys::Win32::System::Console::{
+            AttachConsole, FreeConsole, GenerateConsoleCtrlEvent, CTRL_BREAK_EVENT,
+        };
+
+        // the core runs in its own hidden console, so the signal goes through a temporary attach
+        if AttachConsole(child.id()) != 0 {
+            GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, 0);
+            FreeConsole();
         }
     }
     let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
