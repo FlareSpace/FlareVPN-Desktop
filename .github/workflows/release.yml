@@ -200,8 +200,8 @@ jobs:
             install.ps1
           body: |
             # Changelog
-            - Fixed installation on Fedora and openSUSE
-            - Various fixes and improvements
+            - Fixed incorrect display of protocol and security details for JSON profiles
+            - Added Xray streamSettings support for profile labels
 
   installer:
     name: Installer ${{ matrix.distro }}

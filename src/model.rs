@@ -797,15 +797,7 @@ pub fn profile_from_json(text: &str) -> Option<Profile> {
         return None;
     }
 
-    let outbounds = object.get("outbounds").and_then(Value::as_array);
-    let outbound = outbounds
-        .and_then(|outbounds| {
-            outbounds
-                .iter()
-                .find(|outbound| outbound.get("server").is_some())
-        })
-        .or_else(|| outbounds.and_then(|outbounds| outbounds.first()))
-        .unwrap_or(&value);
+    let outbound = primary_outbound(&value);
 
     let mut server = outbound
         .get("server")
@@ -862,6 +854,24 @@ pub fn profile_from_json(text: &str) -> Option<Profile> {
         config_json: text.to_string(),
         display: OnceLock::new(),
     })
+}
+
+fn primary_outbound(value: &Value) -> &Value {
+    let Some(outbounds) = value.get("outbounds").and_then(Value::as_array) else {
+        return value;
+    };
+    outbounds
+        .iter()
+        .find(|outbound| {
+            outbound.get("server").is_some()
+                || outbound.get("settings").is_some_and(|settings| {
+                    settings.get("vnext").is_some()
+                        || settings.get("servers").is_some()
+                        || settings.get("address").is_some()
+                })
+        })
+        .or_else(|| outbounds.first())
+        .unwrap_or(value)
 }
 
 fn tag_name(value: &Value) -> Option<&str> {
@@ -931,32 +941,40 @@ fn compute_profile_display(profile: &Profile) -> String {
 
     if is_json {
         if let Ok(value) = serde_json::from_str::<Value>(&profile.config_json) {
-            let outbound = value
-                .get("outbounds")
-                .and_then(Value::as_array)
-                .and_then(|outbounds| outbounds.first())
-                .unwrap_or(&value);
+            let outbound = primary_outbound(&value);
+            let stream = outbound.get("streamSettings");
 
             transport = outbound
                 .get("transport")
                 .and_then(|transport| transport.get("type"))
+                .or_else(|| stream.and_then(|stream| stream.get("network")))
                 .and_then(Value::as_str)
                 .unwrap_or("TCP")
                 .to_ascii_uppercase();
             normalize_transport(&mut transport);
 
-            let tls = outbound.get("tls");
-            if tls
-                .and_then(|tls| tls.get("enabled"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-            {
-                let reality = tls
-                    .and_then(|tls| tls.get("reality"))
-                    .and_then(|reality| reality.get("enabled"))
+            if let Some(tls) = outbound.get("tls") {
+                if tls
+                    .get("enabled")
                     .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                security = if reality { "REALITY" } else { "TLS" }.to_string();
+                    .unwrap_or(false)
+                {
+                    let reality = tls
+                        .get("reality")
+                        .and_then(|reality| reality.get("enabled"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    security = if reality { "REALITY" } else { "TLS" }.to_string();
+                }
+            } else if let Some(sec) = stream
+                .and_then(|stream| stream.get("security"))
+                .and_then(Value::as_str)
+            {
+                if sec.eq_ignore_ascii_case("reality") {
+                    security = "REALITY".to_string();
+                } else if sec.eq_ignore_ascii_case("tls") {
+                    security = "TLS".to_string();
+                }
             }
         }
     } else if !profile.uri.is_empty() {
@@ -1705,6 +1723,36 @@ mod tests {
         assert!(!serialized.contains("display"));
         let restored: Profile = serde_json::from_str(&serialized).unwrap();
         assert_eq!(profile_display(&restored), "VLESS / TCP / REALITY | JSON");
+
+        let xray_json = r#"{
+            "outbounds": [
+                { "protocol": "freedom", "tag": "direct" },
+                {
+                    "protocol": "vless",
+                    "tag": "proxy",
+                    "settings": { "vnext": [{ "address": "example.com", "port": 443 }] },
+                    "streamSettings": { "network": "tcp", "security": "reality" }
+                }
+            ]
+        }"#;
+        let xray_profile = profile_from_json(xray_json).expect("xray json should parse");
+        assert_eq!(profile_display(&xray_profile), "VLESS / TCP / REALITY | JSON");
+
+        let singbox_multi = r#"{
+            "outbounds": [
+                { "type": "direct", "tag": "direct" },
+                {
+                    "type": "vless",
+                    "tag": "proxy",
+                    "server": "example.com",
+                    "server_port": 443,
+                    "transport": { "type": "grpc" },
+                    "tls": { "enabled": true, "reality": { "enabled": true } }
+                }
+            ]
+        }"#;
+        let multi_profile = profile_from_json(singbox_multi).expect("sing-box json should parse");
+        assert_eq!(profile_display(&multi_profile), "VLESS / gRPC / REALITY | JSON");
     }
 
     #[test]
