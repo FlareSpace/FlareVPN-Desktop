@@ -54,6 +54,7 @@ const ASSETS: &[(&str, &[u8])] = &[
     asset!("obsidian/gauge.svg"),
     asset!("obsidian/info.svg"),
     asset!("obsidian/key.svg"),
+    asset!("obsidian/layers.svg"),
     asset!("obsidian/link.svg"),
     asset!("obsidian/log.svg"),
     asset!("obsidian/logout.svg"),
@@ -71,12 +72,14 @@ const ASSETS: &[(&str, &[u8])] = &[
     asset!("obsidian/route.svg"),
     asset!("obsidian/search.svg"),
     asset!("obsidian/settings.svg"),
+    asset!("obsidian/shield.svg"),
     asset!("obsidian/spark.svg"),
     asset!("obsidian/telegram.svg"),
     asset!("obsidian/tunnel.svg"),
     asset!("obsidian/upload.svg"),
     asset!("obsidian/user.svg"),
     asset!("obsidian/wallet.svg"),
+    asset!("obsidian/waypoints.svg"),
 ];
 
 impl AssetSource for Assets {

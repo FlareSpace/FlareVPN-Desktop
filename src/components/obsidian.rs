@@ -159,6 +159,15 @@ pub fn menu_row(
     icon: &str,
     label: impl Into<gpui::SharedString>,
 ) -> Stateful<Div> {
+    menu_row_colored(id, icon, label, 0xa9a2ab)
+}
+
+pub fn menu_row_colored(
+    id: impl Into<ElementId>,
+    icon: &str,
+    label: impl Into<gpui::SharedString>,
+    icon_color: u32,
+) -> Stateful<Div> {
     button(id)
         .flex()
         .flex_none()
@@ -170,6 +179,6 @@ pub fn menu_row(
         .text_size(px(12.))
         .cursor_pointer()
         .hover(|style| style.bg(rgba(0xffffff0a)).text_color(rgb(colors::accent())))
-        .child(glyph(icon, 16., 0xa9a2ab))
+        .child(glyph(icon, 16., icon_color))
         .child(label.into())
 }

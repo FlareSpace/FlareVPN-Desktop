@@ -11,7 +11,9 @@ use crate::model::Subscription;
 use crate::theme as colors;
 use crate::updater::{self, UpdateStatus};
 
-use super::obsidian::{button, glyph, gradient, icon_button, menu, menu_row, progress_ring, shadow};
+use super::obsidian::{
+    button, glyph, gradient, icon_button, menu, menu_row, menu_row_colored, progress_ring, shadow,
+};
 
 pub fn menus(
     app: &FlareVpnApp,
@@ -246,11 +248,11 @@ pub fn mode_menu(
         ("proxy", TunnelMode::Proxy, t.mode_proxy),
         ("mixed", TunnelMode::Mixed, t.mode_mixed),
     ] {
+        let active = mode == app.tunnel_mode;
+        let icon_color = if active { colors::accent() } else { 0xa9a2ab };
         panel = panel.child(
-            menu_row(id, mode.icon(), label)
-                .when(mode == app.tunnel_mode, |row| {
-                    row.text_color(rgb(colors::accent()))
-                })
+            menu_row_colored(id, mode.icon(), label, icon_color)
+                .when(active, |row| row.text_color(rgb(colors::accent())))
                 .when(open, |row| {
                     row.on_click(cx.listener(move |app, _, _, cx| app.set_tunnel_mode(mode, cx)))
                 }),

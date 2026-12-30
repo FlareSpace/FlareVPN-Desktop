@@ -70,9 +70,9 @@ pub enum TunnelMode {
 impl TunnelMode {
     pub fn icon(self) -> &'static str {
         match self {
-            Self::Mixed => "route",
-            Self::Proxy => "plug",
-            Self::Tun => "tunnel",
+            Self::Mixed => "layers",
+            Self::Proxy => "waypoints",
+            Self::Tun => "shield",
         }
     }
 
