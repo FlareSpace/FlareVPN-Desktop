@@ -1,6 +1,6 @@
 [package]
 name = "flarevpn-obsidian"
-version = "2.0.5"
+version = "2.0.6"
 edition = "2021"
 description = "FlareVPN Obsidian desktop client built with GPUI"
 publish = false
@@ -14,12 +14,9 @@ anyhow = "1"
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 futures = "0.3"
-# gpui-kit pins the exact framework snapshot `gpui-pre` and re-exports it
-# under the `gpui` lib name, so the imports below stay `use gpui::...`.
-# The official crates.io `gpui` 0.2.2 is no longer updated.
-gpui = { package = "gpui-pre", version = "=0.3.16" }
-gpui-base = "0.13.0"
-gpui-kit = "0.13.0"
+gpui = "0.3.0"
+gpui-base = "1.2.0"
+gpui-kit = "1.2.0"
 reqwest = { package = "zed-reqwest", version = "=0.12.15-zed", default-features = false, features = [
     "brotli",
     "charset",
@@ -64,7 +61,7 @@ raw-window-handle = "0.6"
 # Unit tests build a standalone executor (TestDispatcher) for the HTTP
 # timeout race in `fetch_subscription`.
 [dev-dependencies]
-gpui = { package = "gpui-pre", version = "=0.3.16", features = ["test-support"] }
+gpui = { version = "0.3.0", features = ["test-support"] }
 
 # GPUI is very expensive to build in debug mode. Optimizing dependencies (and
 # doing a light optimization pass on the app itself) keeps the UI responsive
