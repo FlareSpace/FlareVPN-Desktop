@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync } from 'node:f
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const version = '1.14.8';
+const version = '1.14.12';
 const root = fileURLToPath(new URL('.', import.meta.url));
 const source = resolve(process.argv[2] ?? join(root, '..', 'sing-box-flare'));
 const revision = execFileSync('git', ['describe', '--tags', '--always'], {

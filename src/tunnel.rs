@@ -18,7 +18,7 @@ use crate::parser::{converter, dns, inbound, outbound, uri};
 use crate::settings::AppSettings;
 use crate::traffic::TrafficApi;
 
-const VERSION: &str = "1.14.8";
+const VERSION: &str = "1.14.12";
 const PROXY_PORT: u16 = 2080;
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 const STARTUP_GRACE: Duration = Duration::from_millis(800);
