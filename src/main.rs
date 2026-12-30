@@ -4,6 +4,7 @@ mod app;
 mod assets;
 mod autostart;
 mod components;
+mod diagnostics;
 mod dns;
 mod elevation;
 mod http;
@@ -56,11 +57,23 @@ impl LaunchOptions {
 
 fn main() {
     settings::migrate_legacy_data_dir();
+    diagnostics::install_panic_hook();
     if !instance::acquire() {
         return;
     }
     system_proxy::restore();
     let options = LaunchOptions::from_args();
+    diagnostics::log_info(
+        "app",
+        &format!(
+            "starting Flare VPN {} ({}/{}, hidden={}, connect={})",
+            env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            options.hidden,
+            options.connect
+        ),
+    );
     if settings::load().autostart {
         let _ = autostart::apply(true);
     }

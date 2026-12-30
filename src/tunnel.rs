@@ -103,9 +103,25 @@ impl Tunnel {
         let worker = thread::Builder::new()
             .name("sing-box".into())
             .spawn(move || {
-                let error = job(&cancelled, &events)
-                    .err()
-                    .map(|error| format!("{error:#}"));
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    job(&cancelled, &events)
+                }));
+                let error = match outcome {
+                    Ok(Ok(())) => None,
+                    Ok(Err(error)) => {
+                        let message = format!("{error:#}");
+                        crate::diagnostics::log_error("tunnel", &message);
+                        Some(message)
+                    }
+                    Err(payload) => {
+                        let message = format!(
+                            "tunnel worker panicked: {}",
+                            crate::diagnostics::format_panic_payload(&*payload)
+                        );
+                        crate::diagnostics::log_error("tunnel", &message);
+                        Some(message)
+                    }
+                };
                 let _ = events.unbounded_send(Event::Exited(error));
             })?;
         Ok((
@@ -1099,8 +1115,7 @@ fn migrate_outbounds(config: &mut Value) -> Result<(String, HashMap<String, &'st
         .or(primary)
         .or_else(|| {
             config["endpoints"]
-                .as_array()
-                .unwrap()
+                .as_array()?
                 .first()
                 .and_then(|entry| entry["tag"].as_str())
                 .map(str::to_owned)
@@ -1156,15 +1171,28 @@ fn run(
             .context("Invalid probe configuration")?;
         config_object.remove("services");
         config_object.remove("experimental");
-        config["inbounds"][0]["listen_port"] = json!(port);
-        config["inbounds"][0]["set_system_proxy"] = json!(false);
+        let inbound = config
+            .get_mut("inbounds")
+            .and_then(Value::as_array_mut)
+            .and_then(|items| items.first_mut())
+            .context("Missing probe inbound")?;
+        inbound["listen_port"] = json!(port);
+        inbound["set_system_proxy"] = json!(false);
     }
     let config = serde_json::to_vec(&config)?;
     if !matches!(cancelled.try_recv(), Err(TryRecvError::Empty)) {
         return Ok(());
     }
 
-    run_core(binary, &config, traffic.as_ref(), log, cancelled, events)
+    run_core(
+        binary,
+        &config,
+        traffic.as_ref(),
+        log,
+        probe_port.is_some(),
+        cancelled,
+        events,
+    )
 }
 
 fn verify_core(binary: &Path) -> Result<()> {
@@ -1201,7 +1229,7 @@ fn run_blocker(
     if !matches!(cancelled.try_recv(), Err(TryRecvError::Empty)) {
         return Ok(());
     }
-    run_core(binary, &config, None, None, cancelled, events)
+    run_core(binary, &config, None, None, false, cancelled, events)
 }
 
 fn blocker_configuration(mode: TunnelMode, settings: &AppSettings) -> Result<Value> {
@@ -1241,6 +1269,7 @@ fn run_core(
     config: &[u8],
     traffic: Option<&TrafficApi>,
     log: Option<&CoreLog>,
+    force_kill: bool,
     cancelled: &mpsc::Receiver<()>,
     events: &UnboundedSender<Event>,
 ) -> Result<()> {
@@ -1282,7 +1311,7 @@ fn run_core(
         job.assign(&child);
     }
     let result = monitor(&mut child, config, traffic, log, cancelled, events);
-    stop_child(&mut child);
+    stop_child(&mut child, force_kill);
     result
 }
 
@@ -1307,11 +1336,23 @@ fn monitor(
             }
         }
     });
-    child
+    if let Err(error) = child
         .stdin
         .take()
         .context("Missing sing-box stdin")?
-        .write_all(config)?;
+        .write_all(config)
+    {
+        let mut last_error = None;
+        while let Ok(line) = lines.recv_timeout(Duration::from_millis(50)) {
+            if line.contains("FATAL") || line.contains("ERROR") {
+                last_error = Some(line);
+            }
+        }
+        if let Some(detail) = last_error {
+            bail!("{detail}");
+        }
+        return Err(error).context("Failed to pass configuration to sing-box");
+    }
 
     let started_at = Instant::now();
     let mut started = false;
@@ -1354,45 +1395,99 @@ fn monitor(
     }
 }
 
-fn stop_child(child: &mut Child) {
+fn stop_child(child: &mut Child, force_kill: bool) {
     if matches!(child.try_wait(), Ok(Some(_))) {
         return;
     }
+    if force_kill {
+        terminate_child(child);
+        return;
+    }
+    #[cfg(unix)]
+    let signaled = {
+        let pid = child.id() as libc::pid_t;
+        if pid > 0 {
+            // process-group signal, reaching any helper that may still hold the TUN device
+            unsafe { libc::kill(-pid, libc::SIGTERM) == 0 || libc::kill(pid, libc::SIGTERM) == 0 }
+        } else {
+            false
+        }
+    };
+    #[cfg(windows)]
+    let signaled = send_ctrl_break(child.id());
+    #[cfg(not(any(unix, windows)))]
+    let signaled = false;
+    if signaled {
+        let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
+        while Instant::now() < deadline {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+    terminate_child(child);
+}
+
+fn terminate_child(child: &mut Child) {
     #[cfg(unix)]
     {
         let pid = child.id() as libc::pid_t;
-        // process-group signal, reaching any helper that may still hold the TUN device
-        unsafe {
-            if libc::kill(-pid, libc::SIGTERM) != 0 {
-                libc::kill(pid, libc::SIGTERM);
+        if pid > 0 {
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
             }
         }
     }
-    #[cfg(windows)]
-    unsafe {
-        use windows_sys::Win32::System::Console::{
-            AttachConsole, FreeConsole, GenerateConsoleCtrlEvent, CTRL_BREAK_EVENT,
-        };
-
-        // the core runs in its own hidden console, so the signal goes through a temporary attach
-        if AttachConsole(child.id()) != 0 {
-            GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, 0);
-            FreeConsole();
-        }
-    }
-    let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
-    while Instant::now() < deadline {
-        if matches!(child.try_wait(), Ok(Some(_))) {
-            return;
-        }
-        thread::sleep(Duration::from_millis(25));
-    }
-    #[cfg(unix)]
-    unsafe {
-        libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
-    }
     let _ = child.kill();
     let _ = child.wait();
+}
+
+#[cfg(windows)]
+fn send_ctrl_break(pid: u32) -> bool {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
+    use windows_sys::Win32::System::Console::{
+        AttachConsole, FreeConsole, GenerateConsoleCtrlEvent, GetConsoleWindow,
+        SetConsoleCtrlHandler, CTRL_BREAK_EVENT,
+    };
+
+    static CONSOLE_LOCK: Mutex<()> = Mutex::new(());
+    static HANDLER_INSTALLED: AtomicBool = AtomicBool::new(false);
+
+    unsafe extern "system" fn ignore_ctrl_break(ctrl_type: u32) -> windows_sys::core::BOOL {
+        if ctrl_type == CTRL_BREAK_EVENT {
+            1
+        } else {
+            0
+        }
+    }
+
+    if pid == 0 {
+        return false;
+    }
+    let _guard = CONSOLE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    unsafe {
+        if !GetConsoleWindow().is_null() {
+            return false;
+        }
+        if AttachConsole(pid) == 0 {
+            return false;
+        }
+        if !HANDLER_INSTALLED.load(Ordering::Acquire) {
+            // permanent handler because GenerateConsoleCtrlEvent delivers asynchronously
+            if SetConsoleCtrlHandler(Some(ignore_ctrl_break), 1) == 0 {
+                FreeConsole();
+                return false;
+            }
+            HANDLER_INSTALLED.store(true, Ordering::Release);
+        }
+        let sent = GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, pid) != 0;
+        FreeConsole();
+        sent
+    }
 }
 
 #[cfg(windows)]

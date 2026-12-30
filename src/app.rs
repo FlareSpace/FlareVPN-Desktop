@@ -930,6 +930,12 @@ impl FlareVpnApp {
                             tunnel::Event::Exited(error) => {
                                 app.set_status(VpnStatus::Disconnected, cx);
                                 if stopping {
+                                    if let Some(error) = error {
+                                        crate::diagnostics::log_warn(
+                                            "tunnel",
+                                            &format!("shutdown exited with error: {error}"),
+                                        );
+                                    }
                                     app.reconnect_attempt = 0;
                                     app.release_network_state();
                                 } else {
@@ -2173,6 +2179,7 @@ impl FlareVpnApp {
     }
 
     fn record_event(&mut self, message: String) {
+        crate::diagnostics::log_journal(&message);
         if self.journal.len() == 100 {
             self.journal.remove(0);
         }
@@ -2945,14 +2952,31 @@ impl FlareVpnApp {
             let queue = queue.clone();
             let sender = sender.clone();
             std::thread::spawn(move || loop {
-                let next = queue.lock().expect("ping queue").pop_front();
+                let next = queue
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .pop_front();
                 let Some((id, host, port)) = next else {
                     break;
                 };
-                let outcome = if ping_type == PingType::Icmp {
-                    ping::icmp_ping(&host, timeout)
-                } else {
-                    ping::tcp_ping(&host, port, timeout)
+                let outcome = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    if ping_type == PingType::Icmp {
+                        ping::icmp_ping(&host, timeout)
+                    } else {
+                        ping::tcp_ping(&host, port, timeout)
+                    }
+                })) {
+                    Ok(outcome) => outcome,
+                    Err(payload) => {
+                        crate::diagnostics::log_error(
+                            "ping",
+                            &format!(
+                                "worker panicked for '{host}:{port}': {}",
+                                crate::diagnostics::format_panic_payload(&*payload)
+                            ),
+                        );
+                        PingOutcome::Failed
+                    }
                 };
                 if sender.unbounded_send((id, outcome)).is_err() {
                     break;
@@ -3021,8 +3045,14 @@ impl FlareVpnApp {
         let message = message.into();
         match kind {
             ToastKind::Success => self.record_event(message.clone()),
-            ToastKind::Warning => self.record_event(message.clone()),
-            ToastKind::Error => self.record_event(self.strings().home.operation_failed.to_owned()),
+            ToastKind::Warning => self.record_event(format!("WARN: {message}")),
+            ToastKind::Error => {
+                if message.trim().is_empty() {
+                    self.record_event(format!("ERROR: {}", self.strings().home.operation_failed));
+                } else {
+                    self.record_event(format!("ERROR: {message}"));
+                }
+            }
         }
         let duration = Duration::from_secs_f32(seconds.max(0.));
         if self.toasts.len() >= TOAST_LIMIT {

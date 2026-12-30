@@ -3,7 +3,9 @@ use std::sync::Mutex;
 static INSTANCE: Mutex<Option<platform::Guard>> = Mutex::new(None);
 
 pub fn acquire() -> bool {
-    let mut slot = INSTANCE.lock().expect("instance lock");
+    let mut slot = INSTANCE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     if slot.is_some() {
         return true;
     }
@@ -18,7 +20,9 @@ pub fn acquire() -> bool {
 
 #[cfg(windows)]
 pub fn release() {
-    *INSTANCE.lock().expect("instance lock") = None;
+    *INSTANCE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
 }
 
 #[cfg(unix)]

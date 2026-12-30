@@ -200,9 +200,8 @@ jobs:
             install.ps1
           body: |
             # Changelog
-            - Updated sing-box-flare to 1.14.12
-            - Added automatic updates
-            - Improved config converter
+            - Fixed crashes during ping and tunnel disconnect on Windows
+            - Added extended error handling and crash logging
 
   installer:
     name: Installer ${{ matrix.distro }}

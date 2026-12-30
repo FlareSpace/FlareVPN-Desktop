@@ -141,9 +141,15 @@ pub async fn proxy_ping(
     executor: gpui::BackgroundExecutor,
 ) -> PingOutcome {
     let started = Instant::now();
-    let Ok((probe, mut events, port)) = Tunnel::start_probe(profile.clone(), settings.clone())
-    else {
-        return PingOutcome::Failed;
+    let (probe, mut events, port) = match Tunnel::start_probe(profile.clone(), settings.clone()) {
+        Ok(session) => session,
+        Err(error) => {
+            crate::diagnostics::log_warn(
+                "ping",
+                &format!("probe start failed for '{}': {error:#}", profile.name),
+            );
+            return PingOutcome::Failed;
+        }
     };
     let outcome = match futures::future::select(events.next(), executor.timer(timeout)).await {
         Either::Left((Some(Event::Started(_)), _)) => match ReqwestClient::through_socks(port) {
@@ -151,8 +157,21 @@ pub async fn proxy_ping(
                 let remaining = timeout.saturating_sub(started.elapsed());
                 http_ping(Arc::new(client), executor.clone(), url, remaining).await
             }
-            Err(_) => PingOutcome::Failed,
+            Err(error) => {
+                crate::diagnostics::log_warn(
+                    "ping",
+                    &format!("socks client failed for '{}': {error}", profile.name),
+                );
+                PingOutcome::Failed
+            }
         },
+        Either::Left((Some(Event::Exited(Some(error))), _)) => {
+            crate::diagnostics::log_warn(
+                "ping",
+                &format!("probe exited for '{}': {error}", profile.name),
+            );
+            PingOutcome::Failed
+        }
         Either::Left(_) => PingOutcome::Failed,
         Either::Right(_) => PingOutcome::Timeout,
     };
