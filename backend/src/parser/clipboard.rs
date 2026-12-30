@@ -631,8 +631,14 @@ fn parse_interval_to_seconds(s: &str) -> i64 {
 
 fn extract_name_from_json(json_str: &str) -> String {
     if let Ok(v) = serde_json::from_str::<Value>(json_str) {
-        if let Some(remarks) = v.get("remarks").and_then(|r| r.as_str()) {
-            return decode_subscription_name(remarks);
+        for candidate in [
+            v.get("remarks"),
+            v.get("config").and_then(|config| config.get("remarks")),
+            v.get("name"),
+        ] {
+            if let Some(name) = candidate.and_then(|r| r.as_str()).filter(|n| !n.trim().is_empty()) {
+                return decode_subscription_name(name);
+            }
         }
     }
     "Custom Profile".to_string()

@@ -1543,6 +1543,95 @@ mod tests {
     }
 
     #[test]
+    fn converts_wrapped_xray_config_with_tcp_fragment_and_loopbacks() {
+        const ID: &str = "11111111-1111-1111-1111-111111111111";
+        const KEY: &str = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE";
+        let fragment = json!({
+            "tcp": [{
+                "type": "fragment",
+                "settings": {"delay": "10-20", "length": "3-5", "packets": "tlshello", "maxSplit": "3-6"}
+            }]
+        });
+        let source = json!({
+            "name": "Auto",
+            "config": {
+                "dns": {"servers": ["1.1.1.1", "https://1.1.1.1/dns-query", "8.8.8.8"], "queryStrategy": "UseIPv4"},
+                "routing": {
+                    "rules": [
+                        {"type": "field", "ruleTag": "STAGE_AI", "inboundTag": ["lb-ai"], "balancerTag": "AUTO"},
+                        {"type": "field", "ruleTag": "STAGE_SD", "inboundTag": ["lb-sd"], "balancerTag": "CSD"},
+                        {"type": "field", "domain": ["domain:example.org"], "balancerTag": "FAST"},
+                        {"type": "field", "domain": ["domain:nalog.gov.ru"], "outboundTag": "direct"},
+                        {"type": "field", "network": "tcp,udp", "balancerTag": "AUTO"}
+                    ],
+                    "balancers": [
+                        {"tag": "AUTO", "selector": ["proxy"], "strategy": {"type": "leastLoad"}, "fallbackTag": "lb-sd"},
+                        {"tag": "CSD", "selector": ["csd"], "strategy": {"type": "leastPing"}},
+                        {"tag": "FAST", "selector": ["csd"], "fallbackTag": "lb-ai"}
+                    ]
+                },
+                "outbounds": [
+                    {
+                        "tag": "proxy",
+                        "protocol": "vless",
+                        "settings": {"vnext": [{"address": "192.0.2.10", "port": 443, "users": [{"id": ID, "encryption": "none"}]}]},
+                        "streamSettings": {
+                            "network": "grpc",
+                            "grpcSettings": {"serviceName": "cdn.v2.AssetSync", "mode": false},
+                            "security": "reality",
+                            "realitySettings": {"serverName": "example.org", "publicKey": KEY, "shortId": "", "fingerprint": "ios"},
+                            "finalmask": fragment
+                        }
+                    },
+                    {
+                        "tag": "csd",
+                        "protocol": "vless",
+                        "settings": {"vnext": [{"address": "192.0.2.20", "port": 443, "users": [{"id": ID, "encryption": "none", "flow": "xtls-rprx-vision"}]}]},
+                        "streamSettings": {
+                            "network": "tcp",
+                            "security": "reality",
+                            "realitySettings": {"serverName": "example.org", "publicKey": KEY, "shortId": "", "fingerprint": "chrome"},
+                            "finalmask": fragment
+                        }
+                    },
+                    {"tag": "direct", "protocol": "freedom"},
+                    {"tag": "block", "protocol": "blackhole"},
+                    {"tag": "lb-sd", "protocol": "loopback", "settings": {"inboundTag": "lb-sd"}},
+                    {"tag": "lb-ai", "protocol": "loopback", "settings": {"inboundTag": "lb-ai"}}
+                ],
+                "burstObservatory": {
+                    "pingConfig": {"destination": "https://www.gstatic.com/generate_204"}
+                }
+            }
+        });
+        let parsed = crate::model::profile_from_json(&source.to_string()).unwrap();
+        assert_eq!(parsed.name, "Auto");
+        assert_eq!(parsed.protocol, "vless");
+        assert_eq!(parsed.server, "192.0.2.10");
+        assert_eq!(parsed.port, 443);
+
+        let converted = converter::convert_if_needed(&source.to_string(), true).unwrap();
+        let config: Value = serde_json::from_str(&converted).unwrap();
+        let outbounds = config["outbounds"].as_array().unwrap();
+        assert!(!outbounds
+            .iter()
+            .any(|ob| ob["tag"].as_str().is_some_and(|tag| tag.starts_with("lb-"))));
+        assert_eq!(outbounds[0]["tls"]["fragment"], true);
+        assert_eq!(outbounds[1]["tls"]["fragment"], true);
+        let auto = outbounds.iter().find(|ob| ob["tag"] == "AUTO").unwrap();
+        assert_eq!(auto["type"], "urltest");
+        assert_eq!(auto["outbounds"], json!(["proxy", "csd"]));
+        assert_eq!(auto["url"], "https://www.gstatic.com/generate_204");
+        let fast = outbounds.iter().find(|ob| ob["tag"] == "FAST").unwrap();
+        assert_eq!(fast["outbounds"], json!(["csd", "proxy"]));
+        let rules = config["route"]["rules"].as_array().unwrap();
+        assert!(!rules.iter().any(|rule| !rule["inbound"].is_null()));
+
+        let built = configuration(&parsed, &[], TunnelMode::Proxy, &AppSettings::default()).unwrap();
+        check_with_core(&built, "vless-fragment-loopback");
+    }
+
+    #[test]
     fn reports_incompatible_xray_features_before_starting_the_core() {
         for (outbound, expected) in [
             (
@@ -1557,6 +1646,18 @@ mod tests {
             (
                 json!({"protocol": "vless", "settings": {"id": "test"}}),
                 "Missing server address",
+            ),
+            (
+                json!({"protocol": "vless", "streamSettings": {"security": "none", "finalmask": {"tcp": [{"type": "fragment", "settings": {"packets": "tlshello"}}]}}}),
+                "Unsupported Xray finalmask options",
+            ),
+            (
+                json!({"protocol": "vless", "streamSettings": {"security": "tls", "finalmask": {"tcp": [{"type": "fragment", "settings": {"packets": "1-3"}}]}}}),
+                "Unsupported Xray finalmask options",
+            ),
+            (
+                json!({"protocol": "vless", "streamSettings": {"security": "tls", "finalmask": {"tcp": [{"type": "header-custom"}]}}}),
+                "Unsupported Xray finalmask options",
             ),
         ] {
             let error = converter::convert_if_needed(&outbound.to_string(), true).unwrap_err();

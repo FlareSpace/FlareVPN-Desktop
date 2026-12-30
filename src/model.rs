@@ -797,7 +797,17 @@ pub fn profile_from_json(text: &str) -> Option<Profile> {
         return None;
     }
 
-    let outbound = primary_outbound(&value);
+    let config = value
+        .get("config")
+        .filter(|nested| {
+            nested.is_object()
+                && value.get("outbounds").is_none()
+                && value.get("endpoints").is_none()
+                && value.get("type").is_none()
+                && value.get("protocol").is_none()
+        })
+        .unwrap_or(&value);
+    let outbound = primary_outbound(config);
 
     let mut server = outbound
         .get("server")
@@ -828,11 +838,13 @@ pub fn profile_from_json(text: &str) -> Option<Profile> {
         .unwrap_or("json")
         .to_string();
 
-    let name = object
+    let name = config
         .get("remarks")
+        .or_else(|| object.get("remarks"))
+        .or_else(|| object.get("name"))
         .and_then(Value::as_str)
         .filter(|name| !name.trim().is_empty())
-        .or_else(|| tag_name(&value))
+        .or_else(|| tag_name(config))
         .or_else(|| tag_name(outbound))
         .or_else(|| {
             outbound

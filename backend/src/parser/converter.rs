@@ -1,5 +1,5 @@
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{HashMap, HashSet};
 
 use crate::parser::dns::migrate_dns_server_object;
 use crate::parser::inbound::create_tun_inbound;
@@ -10,6 +10,13 @@ pub fn convert_if_needed(json_str: &str, is_doh_enabled: bool) -> Result<String,
     let Ok(mut source) = serde_json::from_str::<Value>(trimmed) else {
         return Ok(trimmed.to_owned());
     };
+    if source.get("outbounds").is_none()
+        && source.get("endpoints").is_none()
+        && source.get("routing").is_none()
+        && source["config"].is_object()
+    {
+        source = source.as_object_mut().unwrap().remove("config").unwrap();
+    }
     if source.get("outbounds").is_none() && source["protocol"].is_string() {
         source = json!({"outbounds": [source]});
     }
@@ -39,7 +46,29 @@ pub fn convert_v2ray_to_singbox(xray: &mut Value, is_doh_enabled: bool) -> Resul
     let xray_outbounds = xray["outbounds"]
         .as_array()
         .ok_or("Missing Xray outbounds")?;
-    let mut sb_outbounds = convert_outbounds(xray_outbounds)?;
+    let mut loopback_inbounds = HashMap::new();
+    let mut regular_outbounds = Vec::new();
+    for (index, outbound) in xray_outbounds.iter().enumerate() {
+        let protocol = outbound["protocol"]
+            .as_str()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if protocol == "loopback" {
+            let fallback = format!("outbound-{index}");
+            let tag = outbound["tag"]
+                .as_str()
+                .filter(|tag| !tag.is_empty())
+                .unwrap_or(&fallback);
+            let inbound_tag = outbound["settings"]["inboundTag"]
+                .as_str()
+                .filter(|tag| !tag.is_empty())
+                .ok_or_else(|| format!("Outbound {tag} (loopback): Missing inboundTag"))?;
+            loopback_inbounds.insert(tag.to_owned(), inbound_tag.to_owned());
+        } else {
+            regular_outbounds.push(outbound.clone());
+        }
+    }
+    let mut sb_outbounds = convert_outbounds(&regular_outbounds)?;
     let first = sb_outbounds.first().ok_or("Xray config has no outbounds")?;
     let default_tag = first["tag"].as_str().unwrap().to_owned();
     let mut special = HashMap::new();
@@ -63,7 +92,7 @@ pub fn convert_v2ray_to_singbox(xray: &mut Value, is_doh_enabled: bool) -> Resul
         &default_tag
     };
 
-    let mut proxy_domains_set = BTreeSet::new();
+    let mut proxy_domains_set = std::collections::BTreeSet::new();
     proxy_domains_set.insert("raw.githubusercontent.com".to_string());
 
     for ob in &sb_outbounds {
@@ -87,14 +116,39 @@ pub fn convert_v2ray_to_singbox(xray: &mut Value, is_doh_enabled: bool) -> Resul
         .and_then(|r| r.get("rules"))
         .and_then(|r| r.as_array());
     let mut routing_rules_objects = Vec::new();
-    let mut required_rule_sets = BTreeSet::new();
-    let mut direct_rule_sets = BTreeSet::new();
+    let mut required_rule_sets = std::collections::BTreeSet::new();
+    let mut direct_rule_sets = std::collections::BTreeSet::new();
     let mut direct_domains = Vec::new();
+
+    let loopback_inbound_tags: HashSet<&str> =
+        loopback_inbounds.values().map(String::as_str).collect();
+    let mut loopback_targets: HashMap<String, String> = HashMap::new();
+    let mut skipped_rules = HashSet::new();
+    if let Some(rules) = xray_rules {
+        for (index, rule) in rules.iter().enumerate() {
+            if !is_loopback_dispatch_rule(rule, &loopback_inbound_tags) {
+                continue;
+            }
+            let Some(target) = rule_target(rule) else {
+                continue;
+            };
+            for inbound in rule["inboundTag"].as_array().unwrap() {
+                if let Some(inbound_tag) = inbound.as_str() {
+                    loopback_targets
+                        .entry(inbound_tag.to_owned())
+                        .or_insert_with(|| target.to_owned());
+                }
+            }
+            skipped_rules.insert(index);
+        }
+    }
 
     let xray_balancers = xray_routing
         .and_then(|r| r.get("balancers"))
         .and_then(|r| r.as_array());
     let mut balancer_tags = HashMap::new();
+    let mut balancer_defs: Vec<(String, Vec<String>, Option<String>)> = Vec::new();
+    let mut balancer_index: HashMap<String, usize> = HashMap::new();
 
     if let Some(balancers) = xray_balancers {
         for b in balancers {
@@ -103,7 +157,8 @@ pub fn convert_v2ray_to_singbox(xray: &mut Value, is_doh_enabled: bool) -> Resul
                 continue;
             }
 
-            let mut matched_outbounds = BTreeSet::new();
+            let mut matched_outbounds = Vec::new();
+            let mut seen = HashSet::new();
             if let Some(selectors) = b.get("selector").and_then(|s| s.as_array()) {
                 for sel_val in selectors {
                     let sel = sel_val.as_str().unwrap_or("");
@@ -113,69 +168,77 @@ pub fn convert_v2ray_to_singbox(xray: &mut Value, is_doh_enabled: bool) -> Resul
 
                     for ob in &sb_outbounds {
                         let ob_tag = ob.get("tag").and_then(|t| t.as_str()).unwrap_or("");
-                        if ob_tag.starts_with(sel) {
-                            matched_outbounds.insert(ob_tag.to_string());
+                        if ob_tag.starts_with(sel) && seen.insert(ob_tag.to_string()) {
+                            matched_outbounds.push(ob_tag.to_string());
                         }
                     }
                 }
             }
 
-            if !matched_outbounds.is_empty() {
-                let mut final_b_tag = b_tag.to_string();
-                for ob in &sb_outbounds {
-                    if ob.get("tag").and_then(|t| t.as_str()).unwrap_or("") == final_b_tag {
-                        final_b_tag = format!("{}-urltest", b_tag);
-                        break;
-                    }
-                }
-
-                let mut urltest_ob = Map::new();
-                urltest_ob.insert("type".to_string(), json!("urltest"));
-                urltest_ob.insert("tag".to_string(), json!(final_b_tag));
-
-                let mut out_arr = Vec::new();
-                for mo in &matched_outbounds {
-                    out_arr.push(json!(mo));
-                }
-                urltest_ob.insert("outbounds".to_string(), json!(out_arr));
-                urltest_ob.insert(
-                    "url".to_string(),
-                    json!("http://www.gstatic.com/generate_204"),
-                );
-                urltest_ob.insert("interval".to_string(), json!("3m"));
-                urltest_ob.insert("tolerance".to_string(), json!(50));
-
-                sb_outbounds.push(Value::Object(urltest_ob));
-                balancer_tags.insert(b_tag.to_string(), final_b_tag.clone());
-            }
+            let fallback = b
+                .get("fallbackTag")
+                .and_then(|t| t.as_str())
+                .filter(|t| !t.is_empty())
+                .map(str::to_owned);
+            balancer_index.insert(b_tag.to_string(), balancer_defs.len());
+            balancer_defs.push((b_tag.to_string(), matched_outbounds, fallback));
         }
     }
 
+    let probe_url = xray["burstObservatory"]["pingConfig"]["destination"]
+        .as_str()
+        .filter(|url| url.starts_with("http://") || url.starts_with("https://"))
+        .unwrap_or("http://www.gstatic.com/generate_204");
+
+    for index in 0..balancer_defs.len() {
+        let mut expanded = Vec::new();
+        let mut seen_outbounds = HashSet::new();
+        let mut visited_balancers = HashSet::new();
+        expand_balancer_members(
+            index,
+            &balancer_defs,
+            &balancer_index,
+            &sb_outbounds,
+            &loopback_inbounds,
+            &loopback_targets,
+            &mut expanded,
+            &mut seen_outbounds,
+            &mut visited_balancers,
+        );
+        if expanded.is_empty() {
+            continue;
+        }
+        let b_tag = &balancer_defs[index].0;
+        let final_b_tag = if sb_outbounds.iter().any(|ob| ob["tag"] == *b_tag) {
+            format!("{b_tag}-urltest")
+        } else {
+            b_tag.clone()
+        };
+        sb_outbounds.push(json!({
+            "type": "urltest",
+            "tag": final_b_tag,
+            "outbounds": expanded,
+            "url": probe_url,
+            "interval": "3m",
+            "tolerance": 50
+        }));
+        balancer_tags.insert(b_tag.clone(), final_b_tag);
+    }
+
     if let Some(rules) = xray_rules {
-        for x_rule in rules {
-            let outbound_tag = x_rule
-                .get("outboundTag")
-                .and_then(|o| o.as_str())
-                .or_else(|| x_rule.get("outbound").and_then(|o| o.as_str()))
-                .unwrap_or("");
-
-            let balancer_tag = x_rule
-                .get("balancerTag")
-                .and_then(|b| b.as_str())
-                .unwrap_or("");
-
-            let raw_actual_out_tag =
-                if !balancer_tag.is_empty() && balancer_tags.contains_key(balancer_tag) {
-                    balancer_tags.get(balancer_tag).unwrap().as_str()
-                } else if !balancer_tag.is_empty() {
-                    balancer_tag
-                } else {
-                    outbound_tag
-                };
-
-            if raw_actual_out_tag.is_empty() {
+        for (index, x_rule) in rules.iter().enumerate() {
+            if skipped_rules.contains(&index) {
                 continue;
             }
+            let Some(target) = rule_target(x_rule) else {
+                continue;
+            };
+            let resolved_target =
+                resolve_loopback_target(target, &loopback_inbounds, &loopback_targets);
+            let raw_actual_out_tag = balancer_tags
+                .get(resolved_target)
+                .map(String::as_str)
+                .unwrap_or(resolved_target);
 
             let actual_out_tag = normalize_tag(raw_actual_out_tag);
             if !special.contains_key(actual_out_tag)
@@ -629,4 +692,107 @@ pub fn convert_v2ray_to_singbox(xray: &mut Value, is_doh_enabled: bool) -> Resul
         .unwrap()
         .replace("\\/", "/");
     Ok(json_output)
+}
+
+fn rule_target(rule: &Value) -> Option<&str> {
+    rule.get("balancerTag")
+        .and_then(Value::as_str)
+        .filter(|tag| !tag.is_empty())
+        .or_else(|| {
+            rule.get("outboundTag")
+                .and_then(Value::as_str)
+                .filter(|tag| !tag.is_empty())
+        })
+        .or_else(|| {
+            rule.get("outbound")
+                .and_then(Value::as_str)
+                .filter(|tag| !tag.is_empty())
+        })
+}
+
+fn is_loopback_dispatch_rule(rule: &Value, loopback_inbounds: &HashSet<&str>) -> bool {
+    let Some(object) = rule.as_object() else {
+        return false;
+    };
+    let Some(inbounds) = object.get("inboundTag").and_then(Value::as_array) else {
+        return false;
+    };
+    if inbounds.is_empty()
+        || !inbounds.iter().all(|entry| {
+            entry
+                .as_str()
+                .is_some_and(|tag| loopback_inbounds.contains(tag))
+        })
+    {
+        return false;
+    }
+    object.keys().all(|key| {
+        matches!(
+            key.as_str(),
+            "type" | "ruleTag" | "inboundTag" | "outboundTag" | "outbound" | "balancerTag"
+        )
+    })
+}
+
+fn resolve_loopback_target<'a>(
+    mut target: &'a str,
+    loopback_inbounds: &'a HashMap<String, String>,
+    loopback_targets: &'a HashMap<String, String>,
+) -> &'a str {
+    let mut visited = HashSet::new();
+    while visited.insert(target) {
+        let Some(inbound_tag) = loopback_inbounds.get(target) else {
+            break;
+        };
+        let Some(next) = loopback_targets.get(inbound_tag) else {
+            break;
+        };
+        target = next.as_str();
+    }
+    target
+}
+
+#[allow(clippy::too_many_arguments)]
+fn expand_balancer_members(
+    index: usize,
+    balancer_defs: &[(String, Vec<String>, Option<String>)],
+    balancer_index: &HashMap<String, usize>,
+    sb_outbounds: &[Value],
+    loopback_inbounds: &HashMap<String, String>,
+    loopback_targets: &HashMap<String, String>,
+    expanded: &mut Vec<String>,
+    seen_outbounds: &mut HashSet<String>,
+    visited_balancers: &mut HashSet<usize>,
+) {
+    if !visited_balancers.insert(index) {
+        return;
+    }
+    for member in &balancer_defs[index].1 {
+        if seen_outbounds.insert(member.clone()) {
+            expanded.push(member.clone());
+        }
+    }
+    if let Some(fallback) = balancer_defs[index].2.as_deref() {
+        let resolved = resolve_loopback_target(fallback, loopback_inbounds, loopback_targets);
+        if let Some(&next_index) = balancer_index.get(resolved) {
+            expand_balancer_members(
+                next_index,
+                balancer_defs,
+                balancer_index,
+                sb_outbounds,
+                loopback_inbounds,
+                loopback_targets,
+                expanded,
+                seen_outbounds,
+                visited_balancers,
+            );
+        } else {
+            let normalized = normalize_tag(resolved);
+            if sb_outbounds.iter().any(|ob| ob["tag"] == normalized)
+                && seen_outbounds.insert(normalized.to_owned())
+            {
+                expanded.push(normalized.to_owned());
+            }
+        }
+    }
 }

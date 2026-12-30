@@ -738,6 +738,24 @@ fn convert_tls(s: &Value, reality: bool, allow_utls: bool) -> Map<String, Value>
     tls
 }
 
+pub fn has_tcp_fragment(stream: &Value) -> bool {
+    stream["finalmask"]["tcp"].as_array().is_some_and(|masks| {
+        !masks.is_empty()
+            && masks.iter().all(|mask| {
+                mask["type"]
+                    .as_str()
+                    .is_some_and(|kind| kind.eq_ignore_ascii_case("fragment"))
+                    && match &mask["settings"]["packets"] {
+                        Value::Null => true,
+                        Value::String(packets) => {
+                            packets.is_empty() || packets.eq_ignore_ascii_case("tlshello")
+                        }
+                        _ => false,
+                    }
+            })
+    })
+}
+
 fn convert_stream_settings(stream: &Value, sb_ob: &mut Map<String, Value>) {
     let security = stream["security"].as_str().unwrap_or("none");
     let network = stream_network(stream);
@@ -753,6 +771,11 @@ fn convert_stream_settings(stream: &Value, sb_ob: &mut Map<String, Value>) {
         ),
         _ => None,
     };
+    if has_tcp_fragment(stream) {
+        if let Some(tls) = sb_ob.get_mut("tls").and_then(Value::as_object_mut) {
+            tls.insert("fragment".into(), json!(true));
+        }
+    }
 
     let mut transport = match network {
         "ws" => {

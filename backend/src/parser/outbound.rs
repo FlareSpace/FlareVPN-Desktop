@@ -1,7 +1,7 @@
 use crate::parser::protocol::{
     convert_http, convert_hysteria, convert_shadowsocks, convert_socks, convert_trojan,
-    convert_tuic, convert_vless, convert_vmess, convert_wireguard, stream_network, unsigned_value,
-    validate_tls,
+    convert_tuic, convert_vless, convert_vmess, convert_wireguard, has_tcp_fragment,
+    stream_network, unsigned_value, validate_tls,
 };
 use serde_json::{json, Map, Value};
 
@@ -197,9 +197,14 @@ fn validate_options(
         validate_tls(&stream["tlsSettings"])?;
     }
     let mask = &stream["finalmask"];
-    if mask["tcp"]
+    let has_tcp_masks = mask["tcp"]
         .as_array()
-        .is_some_and(|masks| !masks.is_empty())
+        .is_some_and(|masks| !masks.is_empty());
+    let supported_tcp_fragment = matches!(security, "tls" | "reality")
+        && !matches!(protocol, "hysteria" | "hy" | "hysteria2" | "hy2" | "tuic")
+        && network != "quic"
+        && has_tcp_fragment(stream);
+    if (has_tcp_masks && !supported_tcp_fragment)
         || (!matches!(protocol, "hysteria" | "hy" | "hysteria2" | "hy2")
             && (mask["udp"]
                 .as_array()
