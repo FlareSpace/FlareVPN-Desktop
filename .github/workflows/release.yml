@@ -24,7 +24,7 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: 1.100.1
+          toolchain: 1.101.0
 
       - name: Rust cache
         uses: swatinem/rust-cache@v2
@@ -89,7 +89,7 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: 1.100.1
+          toolchain: 1.101.0
 
       - name: Rust cache
         uses: swatinem/rust-cache@v2
@@ -200,8 +200,9 @@ jobs:
             install.ps1
           body: |
             # Changelog
-            - Fixed incorrect display of protocol and security details for JSON profiles
-            - Added Xray streamSettings support for profile labels
+            - Updated sing-box-flare to 1.14.12
+            - Added automatic updates
+            - Improved config converter
 
   installer:
     name: Installer ${{ matrix.distro }}
