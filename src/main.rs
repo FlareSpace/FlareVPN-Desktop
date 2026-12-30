@@ -23,6 +23,7 @@ mod theme;
 mod traffic;
 mod tray;
 mod tunnel;
+mod updater;
 mod window_actions;
 
 #[path = "tunnel_parser.rs"]

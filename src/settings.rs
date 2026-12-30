@@ -193,6 +193,11 @@ pub struct AppSettings {
     pub close_to_tray: bool,
     /// Application registration for launch at user login.
     pub autostart: bool,
+    pub auto_check_updates: bool,
+    pub update_check_frequency: crate::updater::UpdateCheckFrequency,
+    pub auto_download_updates: bool,
+    pub auto_install_updates: bool,
+    pub last_update_check: Option<i64>,
     /// Connection of the saved profile as soon as the application starts.
     pub auto_connect: bool,
     /// Automatic reconnect after an unexpected tunnel exit.
@@ -285,6 +290,11 @@ impl Default for AppSettings {
             send_model: false,
             close_to_tray: true,
             autostart: false,
+            auto_check_updates: true,
+            update_check_frequency: crate::updater::UpdateCheckFrequency::Daily,
+            auto_download_updates: false,
+            auto_install_updates: false,
+            last_update_check: None,
             auto_connect: false,
             auto_reconnect: true,
             kill_switch: false,

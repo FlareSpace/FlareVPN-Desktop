@@ -1,6 +1,7 @@
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -29,6 +30,7 @@ use crate::settings::{self, AppSettings, ModifierKey, PingDisplayStyle, PingType
 use crate::theme as colors;
 use crate::traffic::{self, TrafficApi};
 use crate::tunnel::{self, Tunnel};
+use crate::updater::{self, UpdateCheckFrequency, UpdateRelease, UpdateStatus};
 
 pub const SETTINGS_EXIT_MS: u64 = 200;
 pub const SUBMENU_EXIT_MS: u64 = 180;
@@ -238,6 +240,11 @@ pub struct FlareVpnApp {
     toast_id: u64,
     tray: Option<crate::tray::TrayHandle>,
     pub mgmt: crate::management::ManagementState,
+    pub update_status: UpdateStatus,
+    pub last_update_release: Option<UpdateRelease>,
+    update_cancel: Option<Arc<AtomicBool>>,
+    update_gen: u64,
+    install_after_download: bool,
     window_bounds: Option<Bounds<Pixels>>,
 }
 
@@ -292,6 +299,7 @@ pub enum HomeDialog {
     QrCode(String),
     About,
     Journal,
+    Update,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -327,6 +335,7 @@ pub enum SettingsMenuId {
     PingModifier,
     ChainModifier,
     CoreLogLevel,
+    UpdateCheckFrequency,
 }
 
 impl SettingsMenuId {
@@ -347,6 +356,7 @@ impl SettingsMenuId {
             Self::PingModifier => "ping-modifier",
             Self::ChainModifier => "chain-modifier",
             Self::CoreLogLevel => "core-log-level",
+            Self::UpdateCheckFrequency => "update-check-frequency",
         }
     }
 
@@ -355,6 +365,7 @@ impl SettingsMenuId {
             Self::RemoteDns | Self::SecondaryRemoteDns | Self::TlsFingerprint => 220.0,
             Self::TlsSpoofMethod => 200.0,
             Self::Language => 190.0,
+            Self::UpdateCheckFrequency => 180.0,
             Self::CoreLogLevel => 150.0,
             _ => 170.0,
         }
@@ -367,7 +378,11 @@ impl SettingsMenuId {
             Self::RemoteDns => 6,
             Self::SecondaryRemoteDns => 5,
             Self::RemoteDnsType | Self::SecondaryRemoteDnsType => 3,
-            Self::MuxProtocol | Self::NetworkStack | Self::PingStyle | Self::Language => 3,
+            Self::MuxProtocol
+            | Self::NetworkStack
+            | Self::PingStyle
+            | Self::Language
+            | Self::UpdateCheckFrequency => 3,
             Self::PingModifier => 4,
             Self::ChainModifier => 5,
             Self::CoreLogLevel => 5,
@@ -577,6 +592,11 @@ impl FlareVpnApp {
             toast_id: 0,
             tray: None,
             mgmt: crate::management::ManagementState::new(),
+            update_status: UpdateStatus::Idle,
+            last_update_release: None,
+            update_cancel: None,
+            update_gen: 0,
+            install_after_download: false,
             window_bounds: None,
         }
     }
@@ -3089,6 +3109,9 @@ impl FlareVpnApp {
             "kill_switch" => self.settings.kill_switch,
             "expand_subscriptions_on_start" => self.settings.expand_subscriptions_on_start,
             "core_log_enabled" => self.settings.core_log_enabled,
+            "auto_check_updates" => self.settings.auto_check_updates,
+            "auto_download_updates" => self.settings.auto_download_updates,
+            "auto_install_updates" => self.settings.auto_install_updates,
             _ => false,
         }
     }
@@ -3212,6 +3235,18 @@ impl FlareVpnApp {
                 }
                 true
             }
+            "auto_check_updates" => {
+                self.settings.auto_check_updates = value;
+                true
+            }
+            "auto_download_updates" => {
+                self.settings.auto_download_updates = value;
+                true
+            }
+            "auto_install_updates" => {
+                self.settings.auto_install_updates = value;
+                true
+            }
             _ => false,
         };
 
@@ -3222,6 +3257,7 @@ impl FlareVpnApp {
                 "tls_spoof_enabled" => self.bump_expand("adv-tls-spoof"),
                 "split_tunneling_enabled" => self.bump_expand("basic-split"),
                 "core_log_enabled" => self.bump_expand("basic-logging"),
+                "auto_check_updates" => self.bump_expand("basic-updates"),
                 "update_interval" | "auto_update" => {
                     self.bump_expand("subs-autoupdate");
                     self.next_auto_updates.clear();
@@ -3573,6 +3609,18 @@ impl FlareVpnApp {
             SettingsMenuId::PingModifier => self.modifier_label(self.settings.ping_modifier),
             SettingsMenuId::ChainModifier => self.modifier_label(self.settings.chain_modifier),
             SettingsMenuId::CoreLogLevel => log_level_label(&self.settings.core_log_level),
+            SettingsMenuId::UpdateCheckFrequency => {
+                self.update_frequency_label(self.settings.update_check_frequency).to_string()
+            }
+        }
+    }
+
+    pub fn update_frequency_label(&self, freq: UpdateCheckFrequency) -> &'static str {
+        let u = self.strings().updates;
+        match freq {
+            UpdateCheckFrequency::Daily => u.freq_daily,
+            UpdateCheckFrequency::Weekly => u.freq_weekly,
+            UpdateCheckFrequency::Monthly => u.freq_monthly,
         }
     }
 
@@ -3980,6 +4028,27 @@ impl FlareVpnApp {
                         selected,
                         move |app, cx| {
                             app.settings.core_log_level = level.to_string();
+                            settings::save(&app.settings);
+                            app.close_settings_menu(cx);
+                        },
+                        cx,
+                    ));
+                }
+            }
+            SettingsMenuId::UpdateCheckFrequency => {
+                for (key, freq) in [
+                    ("update-freq-daily", UpdateCheckFrequency::Daily),
+                    ("update-freq-weekly", UpdateCheckFrequency::Weekly),
+                    ("update-freq-monthly", UpdateCheckFrequency::Monthly),
+                ] {
+                    let selected = self.settings.update_check_frequency == freq;
+                    let label = self.update_frequency_label(freq).to_string();
+                    items.push(ui::dropdown_menu_item(
+                        key,
+                        label,
+                        selected,
+                        move |app, cx| {
+                            app.settings.update_check_frequency = freq;
                             settings::save(&app.settings);
                             app.close_settings_menu(cx);
                         },
@@ -4426,6 +4495,285 @@ impl FlareVpnApp {
 
         if !to_update.is_empty() {
             self.auto_update_subscriptions(to_update, cx);
+        }
+
+        if self.settings.auto_check_updates
+            && !self.update_status.is_busy()
+            && !matches!(
+                self.update_status,
+                UpdateStatus::Available(_) | UpdateStatus::ReadyToInstall { .. }
+            )
+        {
+            let now_unix = chrono::Utc::now().timestamp();
+            let interval = self.settings.update_check_frequency.interval_secs();
+            let due = self
+                .settings
+                .last_update_check
+                .is_none_or(|last| now_unix.saturating_sub(last) >= interval);
+            if due {
+                self.check_for_updates(false, cx);
+            }
+        }
+    }
+
+    pub fn check_for_updates(&mut self, manual: bool, cx: &mut Context<Self>) {
+        if self.update_status.is_busy() {
+            return;
+        }
+        self.update_status = UpdateStatus::Checking;
+        self.settings.last_update_check = Some(chrono::Utc::now().timestamp());
+        settings::save(&self.settings);
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = updater::check_latest().await;
+            let _ = this.update(cx, |app, cx| match result {
+                Ok(Some(release)) => {
+                    let found_msg = format!("{} {}", app.strings().updates.found_toast, release.version);
+                    app.last_update_release = Some(release.clone());
+                    app.update_status = UpdateStatus::Available(release);
+                    app.show_toast_for(ToastKind::Success, found_msg, 6., cx);
+                    if app.settings.auto_download_updates {
+                        app.start_update_download(cx);
+                    }
+                    cx.notify();
+                }
+                Ok(None) => {
+                    app.last_update_release = None;
+                    app.update_status = UpdateStatus::UpToDate;
+                    if manual {
+                        app.show_toast(ToastKind::Success, app.strings().updates.up_to_date, cx);
+                    }
+                    cx.notify();
+                }
+                Err(error) => {
+                    app.update_status = UpdateStatus::Error(error.to_string());
+                    if manual {
+                        app.show_toast(
+                            ToastKind::Error,
+                            format!("{}: {error}", app.strings().updates.check_failed),
+                            cx,
+                        );
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn start_update_download(&mut self, cx: &mut Context<Self>) {
+        let Some(release) = self
+            .update_status
+            .release()
+            .cloned()
+            .or_else(|| self.last_update_release.clone())
+        else {
+            return;
+        };
+        if matches!(
+            self.update_status,
+            UpdateStatus::Downloading { .. }
+                | UpdateStatus::Verifying { .. }
+                | UpdateStatus::Installing { .. }
+        ) {
+            return;
+        }
+
+        if let Some(prev) = self.update_cancel.take() {
+            prev.store(true, Ordering::Relaxed);
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.update_cancel = Some(cancel.clone());
+        self.update_gen = self.update_gen.wrapping_add(1);
+        let gen = self.update_gen;
+        let total = release.asset_size;
+        self.update_status = UpdateStatus::Downloading {
+            release: release.clone(),
+            downloaded: 0,
+            total,
+        };
+        cx.notify();
+
+        let (progress_tx, mut progress_rx) = futures::channel::mpsc::unbounded::<(u64, u64)>();
+        let progress_release = release.clone();
+        cx.spawn(async move |this, cx| {
+            while let Some((downloaded, reported_total)) = progress_rx.next().await {
+                let updated = this.update(cx, |app, cx| {
+                    if app.update_gen != gen {
+                        return false;
+                    }
+                    if matches!(app.update_status, UpdateStatus::Downloading { .. }) {
+                        app.update_status = UpdateStatus::Downloading {
+                            release: progress_release.clone(),
+                            downloaded,
+                            total: if reported_total > 0 {
+                                reported_total
+                            } else {
+                                progress_release.asset_size
+                            },
+                        };
+                        cx.notify();
+                    }
+                    true
+                });
+                if !matches!(updated, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        cx.spawn(async move |this, cx| {
+            let result = updater::download_release(&release, cancel.clone(), move |dl, tot| {
+                let _ = progress_tx.unbounded_send((dl, tot));
+            })
+            .await;
+
+            match result {
+                Ok(path) => {
+                    let active = this
+                        .update(cx, |app, cx| {
+                            if app.update_gen != gen {
+                                return false;
+                            }
+                            app.update_status = UpdateStatus::Verifying {
+                                release: release.clone(),
+                            };
+                            cx.notify();
+                            true
+                        })
+                        .unwrap_or(false);
+                    if !active {
+                        let _ = std::fs::remove_file(&path);
+                        return;
+                    }
+
+                    let verify = updater::verify_sha256(
+                        path.clone(),
+                        release.sums_url.clone(),
+                        release.asset_name.clone(),
+                    )
+                    .await;
+                    let _ = this.update(cx, |app, cx| {
+                        if app.update_gen != gen {
+                            let _ = std::fs::remove_file(&path);
+                            return;
+                        }
+                        app.update_cancel = None;
+                        match verify {
+                            Ok(()) => {
+                                app.update_status = UpdateStatus::ReadyToInstall {
+                                    release,
+                                    path,
+                                };
+                                let should_install =
+                                    app.settings.auto_install_updates || app.install_after_download;
+                                app.install_after_download = false;
+                                if should_install {
+                                    app.start_update_install(cx);
+                                } else {
+                                    app.show_toast_for(
+                                        ToastKind::Success,
+                                        app.strings().updates.ready_toast,
+                                        6.,
+                                        cx,
+                                    );
+                                }
+                            }
+                            Err(error) => {
+                                let _ = std::fs::remove_file(&path);
+                                app.install_after_download = false;
+                                app.update_status = UpdateStatus::Error(error.to_string());
+                                app.show_toast(ToastKind::Error, error.to_string(), cx);
+                            }
+                        }
+                        cx.notify();
+                    });
+                }
+                Err(error) => {
+                    let _ = this.update(cx, |app, cx| {
+                        if app.update_gen != gen {
+                            return;
+                        }
+                        app.update_cancel = None;
+                        app.install_after_download = false;
+                        if !cancel.load(Ordering::Relaxed) {
+                            app.update_status = UpdateStatus::Error(error.to_string());
+                            app.show_toast(ToastKind::Error, error.to_string(), cx);
+                        }
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn cancel_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(cancel) = self.update_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.update_gen = self.update_gen.wrapping_add(1);
+        self.install_after_download = false;
+        if let UpdateStatus::ReadyToInstall { path, .. } = &self.update_status {
+            let _ = std::fs::remove_file(path);
+        }
+        if matches!(
+            self.update_status,
+            UpdateStatus::Available(_)
+                | UpdateStatus::Downloading { .. }
+                | UpdateStatus::Verifying { .. }
+                | UpdateStatus::ReadyToInstall { .. }
+                | UpdateStatus::Error(_)
+        ) {
+            self.update_status = UpdateStatus::Idle;
+        }
+        self.close_home_dialog(window, cx);
+        cx.notify();
+    }
+
+    pub fn start_update_install(&mut self, cx: &mut Context<Self>) {
+        match self.update_status.clone() {
+            UpdateStatus::ReadyToInstall { release, path } => {
+                self.update_status = UpdateStatus::Installing {
+                    release: release.clone(),
+                };
+                if let Some(blocker) = self.blocker.take() {
+                    blocker.shutdown();
+                }
+                if let Some(tunnel) = self.tunnel.take() {
+                    tunnel.shutdown();
+                }
+                crate::system_proxy::restore();
+                self.set_status(VpnStatus::Disconnected, cx);
+                cx.notify();
+
+                let kind = release.kind;
+                let task = cx
+                    .background_executor()
+                    .spawn(async move { updater::install_update(kind, &path) });
+                cx.spawn(async move |this, cx| {
+                    let result = task.await;
+                    let _ = this.update(cx, |app, cx| match result {
+                        Ok(()) => {
+                            app.update_status = UpdateStatus::Idle;
+                            app.quit(cx);
+                        }
+                        Err(error) => {
+                            app.update_status = UpdateStatus::Error(error.to_string());
+                            app.show_toast(ToastKind::Error, error.to_string(), cx);
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            }
+            UpdateStatus::Available(_) | UpdateStatus::Error(_) => {
+                self.install_after_download = true;
+                self.start_update_download(cx);
+            }
+            _ => {}
         }
     }
 

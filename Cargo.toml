@@ -38,6 +38,7 @@ uuid = { version = "1", features = ["v4"] }
 libc = "0.2"
 regex = "1"
 hex = "0.4"
+sha2 = "0.11"
 qrcode = { version = "0.15", default-features = false, features = ["svg"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]

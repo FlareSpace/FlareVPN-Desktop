@@ -268,6 +268,134 @@ pub fn client() -> Arc<dyn HttpClient> {
     Arc::new(ReqwestClient::new())
 }
 
+pub async fn get_bytes(url: &str, user_agent: &str, accept: Option<&str>, timeout: Duration) -> Result<Vec<u8>> {
+    let url: Url = url.parse()?;
+    let user_agent = user_agent.to_owned();
+    let accept = accept.map(str::to_owned);
+
+    let mut task = AbortOnDrop(runtime().spawn(async move {
+        let client = reqwest::Client::builder()
+            .connect_timeout(CONNECT_TIMEOUT)
+            .redirect_policy(reqwest::redirect::Policy::none())
+            .build()?;
+
+        let mut headers = HeaderMap::new();
+        headers.insert(header::USER_AGENT, HeaderValue::from_str(&user_agent)?);
+        if let Some(accept) = accept {
+            headers.insert(header::ACCEPT, HeaderValue::from_str(&accept)?);
+        }
+
+        let (status, _, bytes) = tokio::time::timeout(
+            timeout,
+            execute(client, Method::GET, headers, url, Vec::new(), RedirectPolicy::FollowAll),
+        )
+        .await
+        .map_err(|_| anyhow!("request timed out after {:.1}s", timeout.as_secs_f64()))??;
+
+        if !status.is_success() {
+            bail!("HTTP {}", status.as_u16());
+        }
+        Ok::<_, anyhow::Error>(bytes)
+    }));
+
+    (&mut task.0)
+        .await
+        .map_err(|error| anyhow!("http task failed: {error}"))?
+}
+
+pub async fn download_to_file(
+    url: &str,
+    user_agent: &str,
+    destination: std::path::PathBuf,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+    on_progress: impl Fn(u64, u64) + Send + 'static,
+) -> Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::Ordering;
+
+    let url: Url = url.parse()?;
+    let user_agent = user_agent.to_owned();
+
+    let mut task = AbortOnDrop(runtime().spawn(async move {
+        let client = reqwest::Client::builder()
+            .connect_timeout(CONNECT_TIMEOUT)
+            .redirect_policy(reqwest::redirect::Policy::none())
+            .build()?;
+
+        let mut current = url;
+        let mut redirects = 0usize;
+        let response = loop {
+            if cancel.load(Ordering::Relaxed) {
+                bail!("cancelled");
+            }
+            let response = client
+                .request(reqwest::Method::GET, current.clone())
+                .redirect_policy(reqwest::redirect::Policy::none())
+                .header(header::USER_AGENT, &user_agent)
+                .send()
+                .await?;
+            let status = response.status();
+            if !is_redirect(status) {
+                break response;
+            }
+            if redirects >= MAX_REDIRECTS {
+                bail!("too many redirects");
+            }
+            let Some(location) = response
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|value| value.to_str().ok())
+            else {
+                break response;
+            };
+            let next = current
+                .join(location)
+                .map_err(|error| anyhow!("invalid redirect location: {error}"))?;
+            if !matches!(next.scheme(), "http" | "https") {
+                bail!("refusing redirect to unsupported scheme {}", next.scheme());
+            }
+            current = next;
+            redirects += 1;
+        };
+
+        if !response.status().is_success() {
+            bail!("HTTP {}", response.status().as_u16());
+        }
+
+        let total = response.content_length().unwrap_or(0);
+        if let Some(parent) = destination.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut file = std::fs::File::create(&destination)?;
+        let mut stream = response.bytes_stream();
+        let mut downloaded = 0u64;
+        let mut last_report = std::time::Instant::now();
+        on_progress(0, total);
+
+        while let Some(chunk) = stream.next().await {
+            if cancel.load(Ordering::Relaxed) {
+                drop(file);
+                let _ = std::fs::remove_file(&destination);
+                bail!("cancelled");
+            }
+            let chunk = chunk?;
+            file.write_all(&chunk)?;
+            downloaded += chunk.len() as u64;
+            if last_report.elapsed() >= Duration::from_millis(60) {
+                on_progress(downloaded, total);
+                last_report = std::time::Instant::now();
+            }
+        }
+        file.flush()?;
+        on_progress(downloaded, total.max(downloaded));
+        Ok::<_, anyhow::Error>(())
+    }));
+
+    (&mut task.0)
+        .await
+        .map_err(|error| anyhow!("download task failed: {error}"))?
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::{Read as _, Write as _};

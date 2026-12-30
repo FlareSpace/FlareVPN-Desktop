@@ -9,12 +9,13 @@ use gpui::{
     Pixels, Point, SharedString, Window,
 };
 
-use crate::app::{FlareVpnApp, HomeMenu, VpnStatus};
+use crate::app::{FlareVpnApp, HomeDialog, HomeMenu, VpnStatus};
 use crate::model;
 use crate::theme as colors;
+use crate::updater::UpdateStatus;
 
 use super::obsidian::{
-    artwork, button, glyph, gradient, icon_button_without_tooltip, shadow, TEXT,
+    artwork, button, glyph, gradient, icon_button_without_tooltip, progress_ring, shadow, TEXT,
 };
 use super::{
     app_menu, profile_editor, resize_borders, settings_screen, subscriptions, title_bar, toast,
@@ -66,7 +67,9 @@ pub fn render(
                     app.close_profile_editor(window, cx);
                 } else if app.settings_open {
                     cx.stop_propagation();
-                    if app.split_dialog.is_some() {
+                    if matches!(app.home_dialog, Some(HomeDialog::Update)) {
+                        app.close_home_dialog(window, cx);
+                    } else if app.split_dialog.is_some() {
                         app.close_split_dialog(window, cx);
                     } else if app.settings_menu.is_some() {
                         app.close_settings_menu(cx);
@@ -184,6 +187,11 @@ pub fn render(
         .when(app.settings_open, |root| {
             root.when_some(app.settings_menu_view(window, cx), |root, menu| {
                 root.child(menu)
+            })
+            .when(matches!(app.home_dialog, Some(HomeDialog::Update)), |root| {
+                root.when_some(app_menu::dialog(app, window, cx), |root, dialog| {
+                    root.child(dialog)
+                })
             })
         })
         .when(!app.settings_open, |root| {
@@ -891,6 +899,7 @@ fn footer(
         .border_color(rgba(0xffffff0c))
         .bg(rgba(0x151419b8))
         .text_size(px(11.))
+        .children(update_badge(app, compact, cx))
         .child(
             div()
                 .relative()
@@ -939,4 +948,64 @@ fn footer(
                 )
                 .children(app_menu::settings_menu(app, window, cx)),
         )
+}
+
+fn update_badge(
+    app: &FlareVpnApp,
+    compact: bool,
+    cx: &mut Context<FlareVpnApp>,
+) -> Option<AnyElement> {
+    if !app.update_status.show_footer_badge() {
+        return None;
+    }
+
+    let progress = app.update_status.progress();
+    let label = match &app.update_status {
+        UpdateStatus::Available(release) => {
+            if compact {
+                format!("v{}", release.version)
+            } else {
+                format!("{}%", (progress * 100.).round() as u32)
+            }
+        }
+        UpdateStatus::Downloading { .. } => {
+            format!("{}%", (progress * 100.).round().clamp(0., 100.) as u32)
+        }
+        UpdateStatus::Verifying { .. }
+        | UpdateStatus::ReadyToInstall { .. }
+        | UpdateStatus::Installing { .. } => "100%".to_string(),
+        _ => return None,
+    };
+
+    Some(
+        button("footer-update-progress")
+            .aria_label(app.strings().updates.dialog_title)
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(6.))
+            .h(px(26.))
+            .px(px(9.))
+            .rounded_full()
+            .border_1()
+            .border_color(rgba(colors::accent_alpha(0x45)))
+            .bg(rgba(colors::accent_alpha(0x16)))
+            .text_size(px(11.))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(rgb(colors::accent()))
+            .hover(|style| style.bg(rgba(colors::accent_alpha(0x28))))
+            .on_click(cx.listener(|app, _, window, cx| {
+                cx.stop_propagation();
+                app.open_home_dialog(HomeDialog::Update, window, cx);
+            }))
+            .child(
+                div()
+                    .relative()
+                    .flex_none()
+                    .size(px(16.))
+                    .child(progress_ring(progress, 16., 2.2, colors::accent()).size_full()),
+            )
+            .child(label)
+            .into_any_element(),
+    )
 }

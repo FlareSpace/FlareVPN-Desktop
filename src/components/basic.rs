@@ -10,6 +10,7 @@ use super::ui;
 use crate::app::{FlareVpnApp, HomeDialog, SettingsMenuId, SplitTab, TunnelMode};
 use crate::processes::ProcessInfo;
 use crate::theme as colors;
+use crate::updater::{self, UpdateStatus};
 
 pub fn render(app: &mut FlareVpnApp, cx: &mut Context<FlareVpnApp>) -> AnyElement {
     let t = app.strings();
@@ -98,6 +99,7 @@ pub fn render(app: &mut FlareVpnApp, cx: &mut Context<FlareVpnApp>) -> AnyElemen
                 ],
                 None,
             ),
+            updates_section(app, cx),
             ui::section(
                 basic.bindings_title,
                 vec![
@@ -122,6 +124,143 @@ pub fn render(app: &mut FlareVpnApp, cx: &mut Context<FlareVpnApp>) -> AnyElemen
             logging_section(app, cx),
         ],
     )
+}
+
+fn updates_section(app: &mut FlareVpnApp, cx: &mut Context<FlareVpnApp>) -> AnyElement {
+    let u = app.strings().updates;
+    let enabled = app.settings.auto_check_updates;
+    let busy = matches!(app.update_status, UpdateStatus::Checking);
+    let version = updater::current_version();
+
+    let status_text = match &app.update_status {
+        UpdateStatus::Idle => format!("v{version}"),
+        UpdateStatus::Checking => format!("v{version} · {}", u.checking),
+        UpdateStatus::UpToDate => format!("v{version} · {}", u.up_to_date),
+        UpdateStatus::Available(release) => {
+            format!("v{version} · {} {}", u.found_toast, release.version)
+        }
+        UpdateStatus::Downloading {
+            downloaded, total, ..
+        } => {
+            let pct = if *total > 0 {
+                (*downloaded as f32 / *total as f32 * 100.).round().clamp(0., 100.) as u32
+            } else {
+                0
+            };
+            format!("v{version} · {} {pct}%", u.downloading_label)
+        }
+        UpdateStatus::Verifying { .. } => format!("v{version} · {}", u.verifying_label),
+        UpdateStatus::ReadyToInstall { .. } => format!("v{version} · {}", u.ready_label),
+        UpdateStatus::Installing { .. } => format!("v{version} · {}", u.installing_label),
+        UpdateStatus::Error(err) => format!("v{version} · {err}"),
+    };
+
+    let check_button = button("check-updates-button")
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(6.0))
+        .px(px(12.0))
+        .py(px(6.0))
+        .rounded(px(7.0))
+        .bg(rgb(if app.update_status.show_footer_badge() {
+            colors::accent()
+        } else {
+            colors::BG_BUTTON
+        }))
+        .border_1()
+        .border_color(if app.update_status.show_footer_badge() {
+            gpui::Hsla::from(rgb(colors::accent()))
+        } else {
+            colors::BORDER
+        })
+        .text_size(px(12.0))
+        .font_weight(if app.update_status.show_footer_badge() {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::MEDIUM
+        })
+        .text_color(rgb(if app.update_status.show_footer_badge() {
+            0x29201c
+        } else {
+            colors::TEXT_PRIMARY
+        }))
+        .cursor(if busy {
+            CursorStyle::Arrow
+        } else {
+            CursorStyle::PointingHand
+        })
+        .when(busy, |el| el.opacity(0.65))
+        .when(!busy, |el| {
+            let open_dialog = app.update_status.show_footer_badge();
+            el.hover(move |style| {
+                if open_dialog {
+                    style.opacity(0.9)
+                } else {
+                    style.bg(rgb(colors::BG_BUTTON_HOVER))
+                }
+            })
+            .on_click(cx.listener(move |app, _, window, cx| {
+                if app.update_status.show_footer_badge() {
+                    app.open_home_dialog(HomeDialog::Update, window, cx);
+                } else {
+                    app.check_for_updates(true, cx);
+                }
+            }))
+        })
+        .child(if app.update_status.show_footer_badge() {
+            u.install_now
+        } else if busy {
+            u.checking
+        } else {
+            u.check_now
+        });
+
+    let rows = vec![
+        ui::toggle_row(
+            app,
+            u.check_title,
+            Some(u.check_desc),
+            "auto_check_updates",
+            cx,
+        ),
+        ui::collapsible(
+            "basic-updates",
+            app.expand_gen("basic-updates"),
+            app.expand_animating("basic-updates"),
+            enabled,
+            vec![
+                ui::divider(),
+                ui::dropdown_row(
+                    app,
+                    u.frequency_title,
+                    Some(u.frequency_desc),
+                    SettingsMenuId::UpdateCheckFrequency,
+                    cx,
+                ),
+            ],
+        ),
+        ui::divider(),
+        ui::toggle_row(
+            app,
+            u.auto_download_title,
+            Some(u.auto_download_desc),
+            "auto_download_updates",
+            cx,
+        ),
+        ui::divider(),
+        ui::toggle_row(
+            app,
+            u.auto_install_title,
+            Some(u.auto_install_desc),
+            "auto_install_updates",
+            cx,
+        ),
+        ui::divider(),
+        ui::row(u.current_version, Some(&status_text), check_button),
+    ];
+
+    ui::section(u.section_title, rows, None)
 }
 
 fn info_notice(text: &'static str) -> AnyElement {

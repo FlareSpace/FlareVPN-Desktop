@@ -5,12 +5,13 @@ use gpui::{
     AnyElement, Context, FontWeight, MouseButton, Pixels, SharedString, Window,
 };
 
-use crate::app::{FlareVpnApp, HomeDialog, HomeMenu, JournalTab, TunnelMode};
+use crate::app::{FlareVpnApp, HomeDialog, HomeMenu, JournalTab, TunnelMode, VpnStatus};
 use crate::journal::{parse_line, LogEntry, LogLevel};
 use crate::model::Subscription;
 use crate::theme as colors;
+use crate::updater::{self, UpdateStatus};
 
-use super::obsidian::{button, glyph, gradient, icon_button, menu, menu_row, shadow};
+use super::obsidian::{button, glyph, gradient, icon_button, menu, menu_row, progress_ring, shadow};
 
 pub fn menus(
     app: &FlareVpnApp,
@@ -338,6 +339,7 @@ pub fn dialog(
         HomeDialog::QrCode(_) => home.qr_code,
         HomeDialog::About => t.about,
         HomeDialog::Journal => home.journal,
+        HomeDialog::Update => t.updates.dialog_title,
     };
 
     let mut panel = div()
@@ -349,6 +351,7 @@ pub fn dialog(
         .w_full()
         .max_w(px(match dialog {
             HomeDialog::Journal => 560.,
+            HomeDialog::Update => 430.,
             HomeDialog::QrCode(_) => 300.,
             _ => 370.,
         }))
@@ -372,6 +375,9 @@ pub fn dialog(
                 .font_weight(FontWeight::SEMIBOLD)
                 .when(matches!(dialog, HomeDialog::About), |title| {
                     title.child(img("icons/app.png").size(px(21.)).flex_none())
+                })
+                .when(matches!(dialog, HomeDialog::Update), |title| {
+                    title.child(glyph("download", 18., colors::accent()))
                 })
                 .child(title)
                 .when(matches!(dialog, HomeDialog::Journal), |row| {
@@ -460,6 +466,9 @@ pub fn dialog(
             };
             panel = panel.child(journal_list(entries, home.journal_empty));
         }
+        HomeDialog::Update => {
+            panel = panel.child(update_dialog_body(app, cx));
+        }
     };
 
     let submit = match dialog {
@@ -472,7 +481,38 @@ pub fn dialog(
     } else {
         t.close
     };
-    if matches!(dialog, HomeDialog::QrCode(_)) {
+    if matches!(dialog, HomeDialog::Update) {
+        let u = t.updates;
+        let can_install = matches!(
+            app.update_status,
+            UpdateStatus::Available(_)
+                | UpdateStatus::ReadyToInstall { .. }
+                | UpdateStatus::Error(_)
+        );
+        let installing = matches!(app.update_status, UpdateStatus::Installing { .. });
+        let install_btn = dialog_button("update-install", u.install_now, true)
+            .when(!can_install, |el| el.opacity(0.45).cursor(gpui::CursorStyle::Arrow))
+            .when(can_install, |el| {
+                el.on_click(cx.listener(|app, _, _, cx| app.start_update_install(cx)))
+            });
+        panel = panel.child(
+            div()
+                .mt(px(20.))
+                .flex()
+                .justify_end()
+                .gap(px(8.))
+                .child(
+                    dialog_button("update-cancel", u.cancel, false)
+                        .when(installing, |el| el.opacity(0.45).cursor(gpui::CursorStyle::Arrow))
+                        .when(!installing, |el| {
+                            el.on_click(cx.listener(|app, _, window, cx| {
+                                app.cancel_update(window, cx);
+                            }))
+                        }),
+                )
+                .child(install_btn),
+        );
+    } else if matches!(dialog, HomeDialog::QrCode(_)) {
         panel = panel.child(
             dialog_button("dismiss-dialog", close, true)
                 .mt(px(20.))
@@ -523,6 +563,245 @@ pub fn dialog(
             .child(panel.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()))
             .into_any_element(),
     )
+}
+
+fn update_dialog_body(app: &FlareVpnApp, cx: &mut Context<FlareVpnApp>) -> AnyElement {
+    let u = app.strings().updates;
+    let progress = app.update_status.progress();
+    let percent = (progress * 100.).round().clamp(0., 100.) as u32;
+    let release = app
+        .update_status
+        .release()
+        .or(app.last_update_release.as_ref());
+
+    let (status_line, size_line) = match &app.update_status {
+        UpdateStatus::Available(rel) => (
+            u.available_label.to_string(),
+            if rel.asset_size > 0 {
+                updater::format_bytes(rel.asset_size)
+            } else {
+                String::new()
+            },
+        ),
+        UpdateStatus::Downloading {
+            downloaded, total, ..
+        } => (
+            u.downloading_label.to_string(),
+            if *total > 0 {
+                format!(
+                    "{} / {}",
+                    updater::format_bytes(*downloaded),
+                    updater::format_bytes(*total)
+                )
+            } else {
+                updater::format_bytes(*downloaded)
+            },
+        ),
+        UpdateStatus::Verifying { .. } => (u.verifying_label.to_string(), String::new()),
+        UpdateStatus::ReadyToInstall { .. } => (u.ready_label.to_string(), String::new()),
+        UpdateStatus::Installing { .. } => (u.installing_label.to_string(), String::new()),
+        UpdateStatus::Error(err) => (err.clone(), String::new()),
+        UpdateStatus::Checking => (u.checking.to_string(), String::new()),
+        _ => (u.up_to_date.to_string(), String::new()),
+    };
+
+    let is_error = matches!(app.update_status, UpdateStatus::Error(_));
+    let notes = release
+        .map(|rel| rel.notes.trim())
+        .filter(|notes| !notes.is_empty());
+    let release_url = release.map(|rel| rel.html_url.clone());
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(14.))
+        .when_some(release, |col, rel| {
+            col.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .text_size(px(13.))
+                    .child(
+                        div()
+                            .px(px(8.))
+                            .py(px(3.))
+                            .rounded(px(6.))
+                            .bg(rgba(0xffffff0d))
+                            .text_color(rgb(colors::TEXT_SECONDARY))
+                            .child(format!("v{}", updater::current_version())),
+                    )
+                    .child(div().text_color(rgb(colors::TEXT_SECONDARY)).child("→"))
+                    .child(
+                        div()
+                            .px(px(8.))
+                            .py(px(3.))
+                            .rounded(px(6.))
+                            .bg(rgba(colors::accent_alpha(0x22)))
+                            .border_1()
+                            .border_color(rgba(colors::accent_alpha(0x45)))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(colors::accent()))
+                            .child(format!("v{}", rel.version)),
+                    ),
+            )
+        })
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(14.))
+                .p(px(12.))
+                .rounded(px(9.))
+                .bg(rgb(0x1a191f))
+                .border_1()
+                .border_color(if is_error {
+                    rgba(0xff7b7244)
+                } else {
+                    rgba(0xffffff12)
+                })
+                .child(
+                    div()
+                        .relative()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(46.))
+                        .child(
+                            progress_ring(
+                                progress,
+                                46.,
+                                3.5,
+                                if is_error { 0xff7b72 } else { colors::accent() },
+                            )
+                            .size_full(),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(if is_error {
+                                    0xff9a92
+                                } else {
+                                    colors::TEXT_PRIMARY
+                                }))
+                                .child(format!("{percent}%")),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.))
+                                .text_size(px(12.))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .text_color(rgb(if is_error {
+                                            0xffb4ae
+                                        } else {
+                                            colors::TEXT_PRIMARY
+                                        }))
+                                        .child(status_line),
+                                )
+                                .when(!size_line.is_empty(), |row| {
+                                    row.child(
+                                        div()
+                                            .flex_none()
+                                            .text_size(px(11.))
+                                            .text_color(rgb(colors::TEXT_SECONDARY))
+                                            .child(size_line),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(4.))
+                                .rounded_full()
+                                .bg(rgba(0xffffff14))
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(gpui::relative(progress))
+                                        .rounded_full()
+                                        .bg(rgb(if is_error { 0xff7b72 } else { colors::accent() })),
+                                ),
+                        ),
+                ),
+        )
+        .when(app.status != VpnStatus::Disconnected, |col| {
+            col.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .px(px(10.))
+                    .py(px(8.))
+                    .rounded(px(7.))
+                    .bg(rgba(colors::accent_alpha(0x12)))
+                    .border_1()
+                    .border_color(rgba(colors::accent_alpha(0x33)))
+                    .text_size(px(11.5))
+                    .text_color(rgb(colors::TEXT_SECONDARY))
+                    .child(glyph("info", 14., colors::accent()))
+                    .child(u.disconnect_notice),
+            )
+        })
+        .when_some(notes, |col, notes| {
+            col.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(colors::TEXT_SECONDARY))
+                            .child(u.changelog),
+                    )
+                    .child(
+                        div()
+                            .id("update-notes-scroll")
+                            .max_h(px(140.))
+                            .overflow_y_scroll()
+                            .p(px(10.))
+                            .rounded(px(8.))
+                            .bg(rgb(0x17161a))
+                            .border_1()
+                            .border_color(rgba(0xffffff0f))
+                            .text_size(px(11.5))
+                            .line_height(px(16.5))
+                            .text_color(rgb(0xc8c2ca))
+                            .child(notes.to_string()),
+                    ),
+            )
+        })
+        .when_some(release_url, |col, url| {
+            col.child(
+                button("update-open-github")
+                    .self_start()
+                    .text_size(px(11.5))
+                    .text_color(rgb(colors::accent()))
+                    .hover(|style| style.opacity(0.8))
+                    .on_click(cx.listener(move |_, _, _, cx| cx.open_url(&url)))
+                    .child(u.open_github),
+            )
+        })
+        .into_any_element()
 }
 
 fn support_links(

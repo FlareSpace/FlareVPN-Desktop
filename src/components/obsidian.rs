@@ -1,9 +1,64 @@
+use std::f32::consts::PI;
+
 use gpui::{
-    div, img, linear_color_stop, linear_gradient, point, prelude::*, px, rgb, rgba, svg, BoxShadow,
-    Div, ElementId, ObjectFit, Stateful, StyledImage,
+    canvas, div, img, linear_color_stop, linear_gradient, point, prelude::*, px, rgb, rgba, svg,
+    BoxShadow, Canvas, Div, ElementId, ObjectFit, PathBuilder, Stateful, StyledImage,
 };
 
 use crate::theme as colors;
+
+pub fn progress_ring(progress: f32, diameter: f32, stroke: f32, color: u32) -> Canvas<()> {
+    let clamped = progress.clamp(0., 1.);
+    canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _| {
+            let radius = (diameter - stroke) / 2.;
+            let center = point(
+                bounds.origin.x + bounds.size.width / 2.,
+                bounds.origin.y + bounds.size.height / 2.,
+            );
+            let segments = 40;
+
+            let mut track = PathBuilder::stroke(px(stroke));
+            for step in 0..=segments {
+                let angle = -PI / 2. + 2. * PI * (step as f32 / segments as f32);
+                let pt = point(
+                    center.x + px(radius * angle.cos()),
+                    center.y + px(radius * angle.sin()),
+                );
+                if step == 0 {
+                    track.move_to(pt);
+                } else {
+                    track.line_to(pt);
+                }
+            }
+            if let Ok(path) = track.build() {
+                window.paint_path(path, rgba(0xffffff1a));
+            }
+
+            if clamped > 0.005 {
+                let arc_steps = ((segments as f32) * clamped).ceil().max(2.) as usize;
+                let mut arc = PathBuilder::stroke(px(stroke));
+                for step in 0..=arc_steps {
+                    let frac = (step as f32 / arc_steps as f32) * clamped;
+                    let angle = -PI / 2. + 2. * PI * frac;
+                    let pt = point(
+                        center.x + px(radius * angle.cos()),
+                        center.y + px(radius * angle.sin()),
+                    );
+                    if step == 0 {
+                        arc.move_to(pt);
+                    } else {
+                        arc.line_to(pt);
+                    }
+                }
+                if let Ok(path) = arc.build() {
+                    window.paint_path(path, rgb(color));
+                }
+            }
+        },
+    )
+}
 
 pub const TEXT: u32 = 0xf2efeb;
 
