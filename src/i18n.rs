@@ -327,6 +327,9 @@ pub struct PingTabStrings {
     pub style_both: &'static str,
     pub timeout: &'static str,
     pub sec: &'static str,
+    pub sorting: &'static str,
+    pub sort_reachable: &'static str,
+    pub sort_reachable_desc: &'static str,
 }
 
 #[derive(Clone, Copy)]
@@ -817,6 +820,9 @@ const EN: Translations = Translations {
         style_both: "Time and Icon",
         timeout: "Timeout",
         sec: "sec",
+        sorting: "Sorting",
+        sort_reachable: "Responding servers first",
+        sort_reachable_desc: "During ping, servers that respond without timeout or errors move to the top of the list.",
     },
 
     subs_tab: SubsTabStrings {
@@ -1303,6 +1309,9 @@ const RU: Translations = Translations {
         style_both: "Время и значок",
         timeout: "Тайм-аут",
         sec: "сек",
+        sorting: "Сортировка",
+        sort_reachable: "Отвечающие серверы сверху",
+        sort_reachable_desc: "При пинге серверы, отвечающие без таймаута и ошибок, поднимаются вверх списка.",
     },
 
     subs_tab: SubsTabStrings {

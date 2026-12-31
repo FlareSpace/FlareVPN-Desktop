@@ -170,6 +170,7 @@ pub struct AppSettings {
     pub ping_test_url: String,
     pub ping_display_style: PingDisplayStyle,
     pub ping_timeout: i64,
+    pub ping_sort_reachable: bool,
     /// Modifier held while left-clicking a profile to run a latency check.
     pub ping_modifier: ModifierKey,
     /// Modifier held while right-clicking a profile to add or remove a chain hop.
@@ -275,6 +276,7 @@ impl Default for AppSettings {
             ping_test_url: "https://www.google.com/generate_204".to_string(),
             ping_display_style: PingDisplayStyle::Time,
             ping_timeout: 10,
+            ping_sort_reachable: true,
             ping_modifier: ModifierKey::Control,
             chain_modifier: ModifierKey::Control,
 
@@ -901,6 +903,7 @@ mod tests {
 
         assert_eq!(restored.ping_type, PingType::Proxy);
         assert_eq!(restored.ping_display_style, PingDisplayStyle::Time);
+        assert!(restored.ping_sort_reachable);
         assert_eq!(restored.tunnel_mode, TunnelMode::Tun);
         assert_eq!(restored.ping_modifier, ModifierKey::Control);
         assert_eq!(restored.chain_modifier, ModifierKey::Control);
@@ -950,6 +953,7 @@ mod tests {
 
         assert_eq!(restored.mux_concurrency, 8);
         assert_eq!(restored.ping_timeout, 10);
+        assert!(restored.ping_sort_reachable);
         assert!(!restored.mux_enabled);
     }
 

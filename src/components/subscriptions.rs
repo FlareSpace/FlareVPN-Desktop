@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::time::Duration;
 
 use gpui::{
@@ -47,7 +48,7 @@ pub fn render(
             && subscription_name(app, subscription)
                 .to_lowercase()
                 .contains(&query);
-        let profiles: Vec<_> = if !searching || title_matches {
+        let mut profiles: Vec<_> = if !searching || title_matches {
             subscription.profiles.iter().collect()
         } else {
             subscription
@@ -61,6 +62,9 @@ pub fn render(
                 })
                 .collect()
         };
+        if app.settings.ping_sort_reachable {
+            sort_reachable_first(&mut profiles, &app.ping_results);
+        }
         let expanded = if searching {
             !app.search_collapsed.contains(&subscription.id)
         } else {
@@ -952,10 +956,68 @@ fn ping_quality(ms: u64) -> (u32, &'static str) {
     }
 }
 
+fn sort_reachable_first(profiles: &mut [&Profile], ping_results: &HashMap<String, PingState>) {
+    profiles.sort_by_key(|profile| {
+        !matches!(
+            ping_results.get(&profile.id),
+            Some(PingState::Done(PingOutcome::Latency(_)))
+        )
+    });
+}
+
 fn ping_icon(path: &'static str, color: u32) -> impl IntoElement {
     svg()
         .path(path)
         .size(px(12.))
         .flex_none()
         .text_color(rgb(color))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn profile(id: &str) -> Profile {
+        Profile {
+            id: id.to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn sorts_only_responding_profiles_to_top_preserving_order() {
+        let items = [
+            profile("timeout"),
+            profile("unpinged"),
+            profile("ok-first"),
+            profile("failed"),
+            profile("loading"),
+            profile("no-addr"),
+            profile("ok-second"),
+        ];
+        let mut refs: Vec<_> = items.iter().collect();
+        let mut results = HashMap::new();
+        results.insert("timeout".to_string(), PingState::Done(PingOutcome::Timeout));
+        results.insert("ok-first".to_string(), PingState::Done(PingOutcome::Latency(120)));
+        results.insert("failed".to_string(), PingState::Done(PingOutcome::Failed));
+        results.insert("loading".to_string(), PingState::Loading);
+        results.insert("no-addr".to_string(), PingState::Done(PingOutcome::NoAddress));
+        results.insert("ok-second".to_string(), PingState::Done(PingOutcome::Latency(40)));
+
+        sort_reachable_first(&mut refs, &results);
+
+        let ordered: Vec<_> = refs.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(
+            ordered,
+            vec![
+                "ok-first",
+                "ok-second",
+                "timeout",
+                "unpinged",
+                "failed",
+                "loading",
+                "no-addr",
+            ]
+        );
+    }
 }

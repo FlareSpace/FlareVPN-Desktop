@@ -104,6 +104,17 @@ pub fn render(app: &mut FlareVpnApp, cx: &mut Context<FlareVpnApp>) -> AnyElemen
                 None,
             ),
             ui::section(
+                t.ping_tab.sorting,
+                vec![ui::toggle_row(
+                    app,
+                    t.ping_tab.sort_reachable,
+                    None,
+                    "ping_sort_reachable",
+                    cx,
+                )],
+                Some(t.ping_tab.sort_reachable_desc),
+            ),
+            ui::section(
                 "",
                 vec![ui::row_with_slider(
                     app,

@@ -3142,6 +3142,7 @@ impl FlareVpnApp {
             "auto_check_updates" => self.settings.auto_check_updates,
             "auto_download_updates" => self.settings.auto_download_updates,
             "auto_install_updates" => self.settings.auto_install_updates,
+            "ping_sort_reachable" => self.settings.ping_sort_reachable,
             _ => false,
         }
     }
@@ -3275,6 +3276,10 @@ impl FlareVpnApp {
             }
             "auto_install_updates" => {
                 self.settings.auto_install_updates = value;
+                true
+            }
+            "ping_sort_reachable" => {
+                self.settings.ping_sort_reachable = value;
                 true
             }
             _ => false,
