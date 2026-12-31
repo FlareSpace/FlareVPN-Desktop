@@ -205,6 +205,7 @@ pub fn render(
                         .pr(px(if compact { 19. } else { 23. }))
                         .pb(px(if compact { 12. } else { 15. }))
                         .on_scroll(cx.listener(|app, _, _, cx| {
+                            app.hovered_profile = None;
                             app.close_sub_menu(cx);
                             app.close_profile_menu(cx);
                         }))
@@ -737,10 +738,13 @@ fn profile_row(
     let click_id = id.clone();
     let chain_id = id.clone();
     let ping_id = id.clone();
+    let hover_id = id.clone();
+    let debug_id = id.clone();
     let ping_state = app.ping_results.get(&profile.id);
     let chain_position = app.chain_position(&profile.id);
     let app_ping_label = app.strings().home.check_ping;
     button(SharedString::from(format!("profile-row-{}", profile.id)))
+        .debug_selector(move || format!("profile-row-{debug_id}"))
         .aria_toggled(if selected {
             gpui::Toggled::True
         } else {
@@ -757,6 +761,14 @@ fn profile_row(
         .when(!selected, |row| {
             row.hover(|style| style.bg(rgba(0xffffff07)))
         })
+        .hover_listener_mode(gpui::HoverListenerMode::InputModalityIndependent)
+        .on_hover(cx.listener(move |app, hovered, _, _| {
+            if *hovered {
+                app.hovered_profile = Some(hover_id.clone());
+            } else if app.hovered_profile.as_deref() == Some(hover_id.as_str()) {
+                app.hovered_profile = None;
+            }
+        }))
         .on_click(cx.listener(move |app, event: &gpui::ClickEvent, _, cx| {
             if app.settings.ping_modifier.active(&event.modifiers()) {
                 app.ping_profile(&click_id, cx);

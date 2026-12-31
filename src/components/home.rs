@@ -106,6 +106,24 @@ pub fn render(
                 app.input("profile_search")
                     .clone()
                     .update(cx, |state, cx| state.focus(window, cx));
+            } else if key.key == "delete"
+                && !key.modifiers.modified()
+                && !app.settings_open
+                && app.profile_editor.is_none()
+                && app.home_dialog.is_none()
+                && app.home_menu.is_none()
+                && app.sub_menu.is_none()
+                && app.profile_menu.is_none()
+                && !app
+                    .input("profile_search")
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+            {
+                if let Some(id) = app.hovered_profile.clone() {
+                    cx.stop_propagation();
+                    app.delete_profile(&id, cx);
+                }
             }
         }))
         .on_click(cx.listener(|app, _, _, cx| app.close_home_menus(cx)))

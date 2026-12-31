@@ -143,6 +143,7 @@ pub struct FlareVpnApp {
     /// replay settled transitions.
     pub expand_started: HashMap<String, Instant>,
     pub selected_profile: Option<String>,
+    pub hovered_profile: Option<String>,
     pub ping_results: HashMap<String, PingState>,
     /// When each profile's last ping settled; the result reveal animation is
     /// only attached within a short window so remounts never replay it.
@@ -510,6 +511,7 @@ impl FlareVpnApp {
             expand_gens: HashMap::new(),
             expand_started: HashMap::new(),
             selected_profile,
+            hovered_profile: None,
             ping_results: HashMap::new(),
             ping_settled: HashMap::new(),
             ping_flush_pending: false,
@@ -2494,6 +2496,7 @@ impl FlareVpnApp {
             self.expanded_subscriptions.insert(id.to_string());
         }
         self.bump_expand(id);
+        self.hovered_profile = None;
         cx.notify();
     }
 
@@ -2798,6 +2801,13 @@ impl FlareVpnApp {
         self.expanded_subscriptions.remove(&id);
         self.expand_gens.remove(&id);
         self.expand_started.remove(&id);
+        if self
+            .hovered_profile
+            .as_deref()
+            .is_some_and(|hovered| profile_ids.contains(hovered))
+        {
+            self.hovered_profile = None;
+        }
         self.ping_results
             .retain(|profile_id, _| !profile_ids.contains(profile_id));
         self.ping_settled
@@ -2806,6 +2816,39 @@ impl FlareVpnApp {
         self.subscription_store.save(&self.subscriptions);
 
         let message = format!("{}: {}", self.strings().subscription_deleted, name);
+        self.show_toast(ToastKind::Success, message, cx);
+    }
+
+    pub fn delete_profile(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some((sub_index, profile_index)) =
+            self.subscriptions
+                .iter()
+                .enumerate()
+                .find_map(|(sub_index, subscription)| {
+                    subscription
+                        .profiles
+                        .iter()
+                        .position(|profile| profile.id == id)
+                        .map(|profile_index| (sub_index, profile_index))
+                })
+        else {
+            return;
+        };
+
+        let name = self.subscriptions[sub_index]
+            .profiles
+            .remove(profile_index)
+            .name;
+        if self.hovered_profile.as_deref() == Some(id) {
+            self.hovered_profile = None;
+        }
+        self.ping_results.remove(id);
+        self.ping_settled.remove(id);
+        self.qr_images.remove(id);
+        self.reconcile_selection(cx);
+        self.subscription_store.save(&self.subscriptions);
+
+        let message = format!("{}: {}", self.strings().profile_deleted, name);
         self.show_toast(ToastKind::Success, message, cx);
     }
 
@@ -2827,6 +2870,8 @@ impl FlareVpnApp {
             .is_some_and(|id| self.find_profile(id).is_none())
         {
             self.selected_profile = None;
+            self.reconnect_gen = self.reconnect_gen.wrapping_add(1);
+            self.reconnect_attempt = 0;
             self.set_status(VpnStatus::Disconnected, cx);
         }
         let selection_changed = self.settings.selected_profile_id != self.selected_profile;
@@ -4458,6 +4503,7 @@ impl FlareVpnApp {
             "profile_search" => {
                 self.search_collapsed.clear();
                 self.profile_pages.clear();
+                self.hovered_profile = None;
                 self.close_sub_menu(cx);
                 self.profile_scroll.set_offset(gpui::point(px(0.), px(0.)));
                 cx.notify();
@@ -5678,5 +5724,95 @@ mod tests {
         cx.update(|cx| FlareVpnApp::open_window(cx, app.clone()));
         cx.run_until_parked();
         assert_eq!(cx.windows().len(), 1);
+    }
+
+    #[gpui::test]
+    fn deletes_hovered_profile_on_delete_key(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let window = cx.open_window(size(px(866.), px(530.)), |_, cx| {
+            let mut app = FlareVpnApp::new(cx);
+            let profiles = vec![
+                Profile {
+                    id: "first-profile".into(),
+                    name: "First".into(),
+                    ..Default::default()
+                },
+                Profile {
+                    id: "second-profile".into(),
+                    name: "Second".into(),
+                    ..Default::default()
+                },
+            ];
+            app.selected_profile = Some("first-profile".into());
+            app.expanded_subscriptions.insert("local".into());
+            app.subscriptions = vec![Subscription {
+                id: "local".into(),
+                name: "Local".into(),
+                url_or_base64: VIRTUAL_SOURCE.into(),
+                profiles,
+                ..Default::default()
+            }];
+            app
+        });
+        let app = window.root(cx).unwrap();
+        let mut ui = VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+
+        let first_pos = ui
+            .debug_bounds("profile-row-first-profile")
+            .expect("first profile row bounds")
+            .center();
+        ui.simulate_mouse_move(first_pos, None, Modifiers::none());
+        ui.run_until_parked();
+        cx.read(|cx| {
+            assert_eq!(
+                app.read(cx).hovered_profile.as_deref(),
+                Some("first-profile")
+            );
+        });
+
+        ui.simulate_keystrokes("ctrl-delete");
+        ui.run_until_parked();
+        cx.read(|cx| assert_eq!(app.read(cx).subscriptions[0].profiles.len(), 2));
+
+        cx.update_window(window.into(), |_, window, cx| {
+            app.read(cx)
+                .input("profile_search")
+                .clone()
+                .update(cx, |state, cx| state.focus(window, cx));
+        })
+        .unwrap();
+        ui.run_until_parked();
+        ui.simulate_keystrokes("delete");
+        ui.run_until_parked();
+        cx.read(|cx| assert_eq!(app.read(cx).subscriptions[0].profiles.len(), 2));
+
+        cx.update_window(window.into(), |_, window, cx| {
+            let focus = app.read(cx).home_focus.clone();
+            focus.focus(window, cx);
+        })
+        .unwrap();
+        ui.run_until_parked();
+        ui.simulate_keystrokes("delete");
+        ui.run_until_parked();
+        cx.read(|cx| {
+            let app = app.read(cx);
+            assert_eq!(app.subscriptions[0].profiles.len(), 1);
+            assert_eq!(app.subscriptions[0].profiles[0].id, "second-profile");
+            assert_eq!(app.hovered_profile.as_deref(), Some("second-profile"));
+            assert!(app.selected_profile.is_none());
+            assert_eq!(app.status, VpnStatus::Disconnected);
+        });
+
+        ui.simulate_keystrokes("delete");
+        ui.run_until_parked();
+        cx.read(|cx| {
+            let app = app.read(cx);
+            assert!(app.subscriptions[0].profiles.is_empty());
+            assert!(app.hovered_profile.is_none());
+        });
     }
 }
