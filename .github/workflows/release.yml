@@ -200,8 +200,8 @@ jobs:
             install.ps1
           body: |
             # Changelog
-            - Fixed crashes during ping and tunnel disconnect on Windows
-            - Added extended error handling and crash logging
+            - Added option to sort responding servers first during ping
+            - Added profile deletion on Delete key press
 
   installer:
     name: Installer ${{ matrix.distro }}
